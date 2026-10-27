@@ -16,6 +16,8 @@
 #   ./install.sh FINGERPRINT or TABULATION, currently only 1 or the other are possible.
 #   ./install.sh TABULATION_PROF builds with TABULATION and 4-body subgraph reuse (-DCHIMES_SUBGRAPH_REUSE).
 #   ./install.sh BOTH builds lmp_mpi_chimes_tabulation and lmp_mpi_chimes_tabulation_prof (with profiling).
+#   ./install.sh FASTMB enables the fast many-body evaluation (pair_style chimesFF fastmb). FASTMB can be
+#   given alone or together with one of the options above, in either order, e.g. ./install.sh TABULATION FASTMB
 
 echo ""
 echo "Note: This install script assumes: "
@@ -28,22 +30,37 @@ echo ""
 TAB_FLAG=""
 FINGERPRINT_FLAG=""
 DO_BOTH=0
+FASTMB_FLAG=""
+MODE=""
 
-if [[ "$1" == "TABULATION" ]]; then
+# FASTMB may accompany one of the other options, so the arguments are scanned rather than only $1 read.
+for opt in "$@"; do
+    if [[ "$opt" == "FASTMB" ]]; then
+        FASTMB_FLAG="-DFASTMB"
+        echo "Enabling FASTMB compilation flag for ChIMES files"
+    elif [[ -z "$MODE" ]]; then
+        MODE="$opt"
+    else
+        echo "ERROR: Options '$MODE' and '$opt' cannot be combined. Use at most one of: TABULATION, TABULATION_PROF, BOTH or FINGERPRINT (optionally with FASTMB)"
+        exit 1
+    fi
+done
+
+if [[ "$MODE" == "TABULATION" ]]; then
     TAB_FLAG="-DTABULATION"
     echo "Enabling TABULATION compilation flag for ChIMES files"
-elif [[ "$1" == "TABULATION_PROF" ]]; then
+elif [[ "$MODE" == "TABULATION_PROF" ]]; then
     TAB_FLAG="-DTABULATION -DCHIMES_SUBGRAPH_REUSE"
     echo "Enabling TABULATION and CHIMES_SUBGRAPH_REUSE compilation flags for ChIMES files"
-elif [[ "$1" == "BOTH" ]]; then
+elif [[ "$MODE" == "BOTH" ]]; then
     TAB_FLAG="-DTABULATION"
     DO_BOTH=1
     echo "Enabling compilation of both TABULATION and TABULATION + profiling executables"
-elif [[ "$1" == "FINGERPRINT" ]]; then
+elif [[ "$MODE" == "FINGERPRINT" ]]; then
     FINGERPRINT_FLAG="-DFINGERPRINT"
     echo "Enabling FINGERPRINT compilation flag for ChIMES files"
-elif [[ -n "$1" ]]; then
-    echo "ERROR: Invalid option '$1'. Use only one of: TABULATION, TABULATION_PROF, BOTH or FINGERPRINT"
+elif [[ -n "$MODE" ]]; then
+    echo "ERROR: Invalid option '$MODE'. Use only one of: TABULATION, TABULATION_PROF, BOTH or FINGERPRINT (optionally with FASTMB)"
     exit 1
 fi
 
@@ -81,10 +98,10 @@ if [[ "$hosttype" == "UT-TACC" ]]; then
 fi
 
 # ********** MODIFIED MAKEFILE HANDLING **********
-if [[ -n "$TAB_FLAG" ]]; then
-    sed -e "/^CCFLAGS[[:space:]]*=/ s|$| $TAB_FLAG|" "$MAKEFILE_SRC" > build/${lammps}/src/MAKE/Makefile.mpi_chimes
-elif [[ -n "$FINGERPRINT_FLAG" ]]; then
-    sed -e "/^CCFLAGS[[:space:]]*=/ s|$| $FINGERPRINT_FLAG|" "$MAKEFILE_SRC" > build/${lammps}/src/MAKE/Makefile.mpi_chimes
+# Append the selected compilation flags to the CCFLAGS line of the makefile
+EXTRA_CCFLAGS="$TAB_FLAG $FINGERPRINT_FLAG $FASTMB_FLAG"
+if [[ -n "${EXTRA_CCFLAGS// /}" ]]; then
+    sed -e "/^CCFLAGS[[:space:]]*=/ s|$| $EXTRA_CCFLAGS|" "$MAKEFILE_SRC" > build/${lammps}/src/MAKE/Makefile.mpi_chimes
 else
     cp "$MAKEFILE_SRC" build/${lammps}/src/MAKE/Makefile.mpi_chimes
 fi
@@ -155,7 +172,7 @@ mv build/${lammps}/src/lmp_mpi_chimes exe
 
 if [[ "$DO_BOTH" -eq 1 ]]; then
     mv exe/lmp_mpi_chimes exe/lmp_mpi_chimes_tabulation
-    sed -e "/^CCFLAGS[[:space:]]*=/ s|$| -DTABULATION -DCHIMES_PROFILE -DCHIMES_PROFILE_EVERY=10|" "$MAKEFILE_SRC" > build/${lammps}/src/MAKE/Makefile.mpi_chimes
+    sed -e "/^CCFLAGS[[:space:]]*=/ s|$| -DTABULATION -DCHIMES_PROFILE -DCHIMES_PROFILE_EVERY=10 $FASTMB_FLAG|" "$MAKEFILE_SRC" > build/${lammps}/src/MAKE/Makefile.mpi_chimes
     cd build/${lammps}/src
     make clean-mpi
     make -j 4 mpi_chimes
@@ -178,5 +195,8 @@ else
     echo "Generated LAMMPS executable with basic ChIMES support (no extra flags):"
 fi
 [[ "$DO_BOTH" -eq 1 ]] || echo "${loc}/exe/lmp_mpi_chimes"
+if [ -n "$FASTMB_FLAG" ]; then
+    echo "The fast many-body evaluation is compiled in; select it with: pair_style chimesFF fastmb"
+fi
 echo "See ${loc}/tests for usage examples"
 echo ""
