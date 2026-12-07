@@ -545,6 +545,10 @@ PairCHIMES::PairCHIMES(LAMMPS *lmp) : Pair(lmp)
 	chimes_calculator.init(me);  
     for_fitting = false;
 #ifdef FASTMB
+    // Defaults of the fastmb evaluation. use_fastmb is set by the keyword "fastmb" in settings();
+    // every kernel is on by default and can be switched off by its keyword (see settings()).
+    // The timers accumulate wall time per phase and are printed by the destructor if the
+    // environment variable CHIMES_TIMING is set to a positive number.
     use_fastmb  = false;
     fastmb_simd = true;
     fastmb_rips = true;
@@ -599,6 +603,7 @@ PairCHIMES::PairCHIMES(LAMMPS *lmp) : Pair(lmp)
 PairCHIMES::~PairCHIMES()
 {
 #ifdef FASTMB
+	// Prints only if CHIMES_TIMING or CHIMES_MEMORY is set; done here so that it covers the whole run
 	report_fastmb_instrumentation();
 #endif
 	if (allocated) 
@@ -624,6 +629,10 @@ void PairCHIMES::settings(int narg, char **arg)
 	// kernel contract the full (i,j)-level table instead of half of it, and nok3 evaluates the
 	// 3-body term by the SIMD tree sweep instead of by pair-level reuse across triangles. The
 	// remaining arguments are handled as before.
+
+	//
+	// The fastmb keywords are removed from the argument list here and the remaining arguments
+	// are passed to the unchanged parsing code below through narg and arg.
 
 	std::vector<char *> other_args;
 
@@ -664,6 +673,7 @@ void PairCHIMES::settings(int narg, char **arg)
 	narg = other_args.size();
 	arg  = other_args.data();
 #else
+	// Built without -DFASTMB: stop with a clear message instead of an unknown-argument error
 	for (int a = 0; a < narg; a++)
 		if (utils::strmatch(arg[a], "^fastmb$"))
 			error -> all(FLERR,"pair_style chimesFF fastmb requires LAMMPS to be installed with ./install.sh FASTMB");
@@ -818,10 +828,17 @@ void PairCHIMES::coeff(int narg, char **arg)
 #endif
 	if (use_fastmb)
 	{
+		// Coefficient trees, cutoff variants and 2-body tables. A non-empty return value means
+		// the parameter file cannot be evaluated by fastmb at all, which is an error.
+
 		std::string why = chimes_calculator.fastmb_init();
 
 		if (!why.empty())
 			error -> all(FLERR, "pair_style chimesFF fastmb: " + why);
+
+		// The reuse kernels are optional refinements. If one cannot be set up for this parameter
+		// file (reason returned as text), that term is evaluated by the tree sweep instead and
+		// the run continues.
 
 		if (fastmb_4b_reuse && (chimes_calculator.poly_orders[2] > 0))
 		{
@@ -852,6 +869,7 @@ void PairCHIMES::coeff(int narg, char **arg)
 			fastmb_3b_reuse = false;
 
 #ifdef TABULATION
+		// A tabulated 2-body term is evaluated by compute_2B from its table, not from the polynomial
 		if (chimes_calculator.tabulate_2B)
 			fastmb_2b_simd = false;
 #endif
@@ -877,11 +895,16 @@ void PairCHIMES::coeff(int narg, char **arg)
 			for (int p = 0; p < npairtyps; p++)
 				chimes_calculator.fastmb_2B_range(p, fastmb_2b_batch_min[p], fastmb_2b_outer[p]);
 
+			// One batch buffer per pair type, each with room for "lanes" pairs: atom indices,
+			// distance and distance vector of each waiting pair
+
 			fastmb_2b_batch_count.assign(npairtyps, 0);
 			fastmb_2b_batch_atoms.resize(npairtyps*lanes*2);
 			fastmb_2b_batch_r    .resize(npairtyps*lanes);
 			fastmb_2b_batch_dr   .resize(npairtyps*lanes*CHDIM);
 		}
+
+		// One line that states which kernels are active; the test scripts read it
 
 		if (comm->me == 0)
 			std::cout << "chimesFF: fastmb many-body evaluation enabled; SIMD batches " << (fastmb_simd ? "on" : "off")
@@ -1416,11 +1439,19 @@ void PairCHIMES::compute(int eflag, int vflag)
 #ifdef FASTMB
 		double time_0 = MPI_Wtime();
 
+		// With fastmb (and without "norips") the cluster lists are built by the bitset
+		// enumeration. It returns false if it cannot be used for this box, and the default
+		// build_mb_neighlists then runs instead. Without fastmb the condition is false and the
+		// default function runs as before.
+
 		if (!(use_fastmb && fastmb_rips && build_fastmb_neighlists()))
 #endif
 		build_mb_neighlists();		
 #ifdef FASTMB
 		double time_1 = MPI_Wtime();
+
+		// The lists are new: index their pairs again (the pair cache is addressed by these
+		// indices) and, for the 3-body reuse kernel, put the triangles in the order it needs
 
 		if (use_fastmb)
 		{
@@ -1453,6 +1484,9 @@ void PairCHIMES::compute(int eflag, int vflag)
 	////////////////////////////////////////
 #ifdef FASTMB
 	double time_2b = MPI_Wtime();
+
+	// The batched function replaces the whole 1- and 2-body loop below. The "else" makes the
+	// loop that follows the alternative, so the default code is not duplicated.
 
 	if (use_fastmb && fastmb_2b_simd)
 		compute_fastmb_2B();
@@ -1591,6 +1625,12 @@ void PairCHIMES::compute(int eflag, int vflag)
 
 		// Distance and cutoff-weighted polynomials of every registered pair, once per step
 
+		//
+		// get_dist returns the minimum-image distance and stores the pair vector, which is kept
+		// for the conversion of dE/dr to forces. fastmb_fill_cache stores fcut*T_n and its
+		// derivative for every cutoff variant of the pair's type. After this loop no 3- or 4-body
+		// kernel computes a distance or a polynomial.
+
 		double time_cache = MPI_Wtime();
 
 		for (int p = 0; p < fastmb_pair_i.size(); p++)
@@ -1726,6 +1766,7 @@ void PairCHIMES::compute(int eflag, int vflag)
 #ifdef FASTMB
 	double time_4b = MPI_Wtime();
 
+	// The next line guards the default 4-body block that follows it
 	if (!use_fastmb)    // Otherwise already done with the 3-body term above
 #endif
 	if (chimes_calculator.poly_orders[2] > 0)
@@ -2012,7 +2053,7 @@ bool PairCHIMES::build_fastmb_neighlists()
 	// the bitsets cannot represent; the caller then uses build_mb_neighlists.
 
 	if ((chimes_calculator.poly_orders[1] == 0) && (chimes_calculator.poly_orders[2] == 0))
-		return true;
+		return true;	// 2-body model: no cluster lists
 
 	neighborlist_3mers.clear();
 	neighborlist_4mers.clear();
@@ -2020,6 +2061,9 @@ bool PairCHIMES::build_fastmb_neighlists()
 	tagint  *tag  = atom -> tag;
 	int     *type = atom -> type;
 	double **x    = atom -> x;
+
+	// The lists are built with cutoff + skin so that they stay valid until LAMMPS rebuilds its
+	// own neighbor list; the kernels apply the exact cutoffs at every step
 
 	double maxcut_3b_padded = maxcut_3b + neighbor -> skin;
 	double maxcut_4b_padded = maxcut_4b + neighbor -> skin;
@@ -2045,11 +2089,14 @@ bool PairCHIMES::build_fastmb_neighlists()
 	{
 		int i = list->ilist[ii];
 
-		if (chimes_type[type[i]-1] < 0)
+		if (chimes_type[type[i]-1] < 0)	// Not a ChIMES atom (hybrid pair styles)
 			continue;
 
 		int                *jlist = list->firstneigh[i];
 		unsigned long long  key_i = ownership_key(tag[i]);
+
+		// Step 1: forward neighbors of i = neighbors with a larger ownership key, inside the
+		// larger of the two padded cutoffs
 
 		forward.clear();
 
@@ -2073,10 +2120,12 @@ bool PairCHIMES::build_fastmb_neighlists()
 				forward.push_back(std::make_pair(key_j, j));
 		}
 
+		// Sorted by ownership key, so position a < b in "forward" means key(a) < key(b)
+
 		std::sort(forward.begin(), forward.end());
 
 		int nf    = forward.size();
-		int nword = (nf + 63) / 64;
+		int nword = (nf + 63) / 64;	// 64-bit words per bitset row
 
 		for (int a = 1; a < nf; a++)
 			if (forward[a].first == forward[a-1].first)    // same tag (the hash is one-to-one)
@@ -2090,7 +2139,9 @@ bool PairCHIMES::build_fastmb_neighlists()
 		in_3b.assign(nf, 0);
 		in_4b.assign(nf, 0);
 
-		// Distances from i and between forward neighbors, each computed once
+		// Step 2: distances from i and between forward neighbors, each computed once. Row a of
+		// adj_3b (adj_4b) is a bitset over the forward neighbors: bit b is set if a and b are
+		// within the padded 3-body (4-body) cutoff of each other.
 
 		for (int a = 0; a < nf; a++)
 		{
@@ -2124,7 +2175,8 @@ bool PairCHIMES::build_fastmb_neighlists()
 			}
 		}
 
-		// Triangles (i,a,b) and tetrahedra (i,a,b,c) with a < b < c in the ownership order
+		// Step 3: triangles (i,a,b) and tetrahedra (i,a,b,c) with a < b < c in the ownership order.
+		// Each cluster is produced exactly once, by its atom with the lowest key.
 
 		for (int a = 0; a < nf; a++)
 		{
@@ -2145,6 +2197,12 @@ bool PairCHIMES::build_fastmb_neighlists()
 					continue;
 
 				// Fourth atoms: neighbors after b that are within the 4-body cutoff of both a and b
+
+				//
+				// One AND per 64 candidates gives the common neighbors of a and b. In the word that
+				// contains b, the bits up to and including b are masked off so that c > b. The set
+				// bits are read with count-trailing-zeros and cleared one at a time
+				// (bits &= bits - 1 clears the lowest set bit).
 
 				for (int w = b/64; w < nword; w++)
 				{
@@ -2201,6 +2259,13 @@ void PairCHIMES::build_fastmb_pair_registry()
 	// cluster slot its pair index and whether the slot runs against the stored (i < j) direction.
 	// Called whenever the many-body neighbor lists are rebuilt.
 
+	//
+	// Stored value for a slot: 2*(pair index) + direction bit. The pair index addresses the pair
+	// cache and the arrays fastmb_pair_i/j/r/dr. The direction bit is 1 if the slot's atoms
+	// (u,v) are stored as (v,u); the tree-sweep path uses it for the sign of the force. The
+	// reuse kernels use only the pair index (">> 1") because they convert dE/dr to forces per
+	// stored pair.
+
 	fastmb_pair_i.clear();
 	fastmb_pair_j.clear();
 	fastmb_3mer_pair_idx.resize(3*neighborlist_3mers.size());
@@ -2218,6 +2283,9 @@ void PairCHIMES::build_fastmb_pair_registry()
 	fastmb_registry_keys.assign(capacity, -1);
 	fastmb_registry_vals.resize(capacity);
 
+	// Position of a key in the table: its own slot if present, otherwise the first empty slot
+	// of its probe sequence. Empty slots hold -1; keys are non-negative.
+
 	auto table_slot = [&](long long key) -> size_t
 	{
 		size_t h = (size_t)((unsigned long long)key * 0x9E3779B97F4A7C15ULL) & (capacity - 1);
@@ -2227,6 +2295,8 @@ void PairCHIMES::build_fastmb_pair_registry()
 
 		return h;
 	};
+
+	// Double the table and insert the existing entries again
 
 	auto grow_table = [&]()
 	{
@@ -2249,6 +2319,10 @@ void PairCHIMES::build_fastmb_pair_registry()
 			fastmb_registry_vals[h] = old_vals[t];
 		}
 	};
+
+	// Index of the pair (u,v), which is created if the pair is new. Local atom indices
+	// (owned and ghost) identify the pair; they are valid until the next reneighboring, which
+	// is when this function runs again.
 
 	auto register_pair = [&](int u, int v) -> int
 	{
@@ -2296,6 +2370,9 @@ void PairCHIMES::build_fastmb_pair_registry()
 		fastmb_4mer_pair_idx[6*c+4] = register_pair(atoms[1], atoms[3]);	// jl
 		fastmb_4mer_pair_idx[6*c+5] = register_pair(atoms[2], atoms[3]);	// kl
 	}
+
+	// Per-pair distance and distance vector (filled every step in compute()) and the polynomial
+	// cache of the calculator, all sized for the new number of pairs
 
 	fastmb_pair_r .resize(fastmb_pair_i.size());
 	fastmb_pair_dr.resize(CHDIM*fastmb_pair_i.size());
@@ -2345,6 +2422,9 @@ void PairCHIMES::compute_fastmb_2B()
 	for (int p = 0; p < npairtyps; p++)
 		fastmb_2b_batch_count[p] = 0;
 
+	// Evaluate the waiting pairs of pair type p (at most "lanes") and apply their forces and
+	// tallies. Called when a buffer is full and once per pair type at the end.
+
 	auto sweep_batch = [&](int p)
 	{
 		const int     npairs = fastmb_2b_batch_count[p];
@@ -2361,6 +2441,8 @@ void PairCHIMES::compute_fastmb_2B()
 			const double *dr      = &drs[CHDIM*w];
 			const double  fscalar = batch_deriv[w] / r[w];
 
+			// dr = x_j - x_i. The force on j is -dE/dr * dr/r and the force on i is the opposite.
+
 			for (int idx = 0; idx < CHDIM; idx++)
 			{
 				f[i][idx] += fscalar * dr[idx];
@@ -2369,6 +2451,9 @@ void PairCHIMES::compute_fastmb_2B()
 
 			if (!evflag)
 				continue;
+
+			// Virial contribution of the pair: -(dE/dr) dr_a dr_b / r, the same expression as in
+			// chimesFF::compute_2B
 
 			if (per_pair_tally)
 			{
@@ -2454,6 +2539,9 @@ void PairCHIMES::compute_fastmb_2B()
 			const double dz    = x[j][2] - zi;
 			const double rsq   = dx*dx + dy*dy + dz*dz;
 
+			// Most neighbors are beyond the 2-body cutoff (the neighbor list is built for the
+			// largest cutoff plus skin); they are rejected before the square root is taken
+
 			if (rsq >= outer*outer*(1.0 + 1.0e-12))	// surely beyond the cutoff; the exact test follows
 				continue;
 
@@ -2461,6 +2549,9 @@ void PairCHIMES::compute_fastmb_2B()
 
 			if (dist >= outer)
 				continue;
+
+			// Above batch_min (with a small margin) the pair has no penalty term and the normal
+			// polynomial form, so it can wait in the batch buffer of its pair type
 
 			if (dist > fastmb_2b_batch_min[p] + 1.0e-9)
 			{
@@ -2508,6 +2599,8 @@ void PairCHIMES::compute_fastmb_2B()
 			}
 		}
 	}
+
+	// Partly filled buffers
 
 	for (int p = 0; p < npairtyps; p++)
 		if (fastmb_2b_batch_count[p] > 0)
@@ -2558,12 +2651,18 @@ void PairCHIMES::build_fastmb_3B_order()
 		return;
 	}
 
+	// Several atom types. The list is already grouped by (i,j): the list builders emit all
+	// triangles of a pair consecutively. Within each (i,j) run the triangles are copied once per
+	// type of atom k, which makes the triangles of one key consecutive without a sort.
+
 	int typ_idxs[3];
 	int run_begin = 0;
 	int dest      = 0;
 
 	while (run_begin < ntriangles)
 	{
+		// Slot 0 holds 2*(pair index of ij) + direction, the same for the whole run
+
 		int run_end = run_begin + 1;
 
 		while ((run_end < ntriangles) && (fastmb_3mer_pair_idx[3*run_end] == fastmb_3mer_pair_idx[3*run_begin]))
@@ -2608,6 +2707,8 @@ void PairCHIMES::compute_fastmb_3B_reuse()
 
 	const int npairs_registered = fastmb_pair_i.size();
 
+	// dE/dr of every registered pair, summed over all triangles that contain the pair
+
 	fastmb_pair_deriv.assign(npairs_registered, 0.0);
 
 	double energy = 0.0;
@@ -2615,6 +2716,10 @@ void PairCHIMES::compute_fastmb_3B_reuse()
 	chimes_calculator.fastmb_compute_3B_reuse(fastmb_3b_keys.size(), fastmb_3b_keys.data(), fastmb_3b_pairs.data(), fastmb_pair_deriv.data(), energy);
 
 	double stress[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+	// One force update per pair instead of one per pair per cluster. dr is the stored vector
+	// from fastmb_pair_i to fastmb_pair_j, so no direction bit is needed here. Pairs that
+	// received nothing (beyond the cutoffs) are skipped.
 
 	for (int p = 0; p < npairs_registered; p++)
 	{
@@ -2641,6 +2746,10 @@ void PairCHIMES::compute_fastmb_3B_reuse()
 		stress[4] -= fscalar * dr[1] * dr[2];	// yz tensor component
 		stress[5] -= fscalar * dr[2] * dr[2];	// zz tensor component
 	}
+
+	// One tally call with the summed energy and virial. ev_tally_mb uses the atom list only for
+	// per-atom tallies, which are not requested on the steps that reach this function, so the
+	// atoms of the first triangle are passed as a valid placeholder.
 
 	if (evflag && !neighborlist_3mers.empty())
 	{
@@ -2709,6 +2818,9 @@ void PairCHIMES::compute_fastmb(int nbody)
 			int     u       = atoms[slot_atoms[s][0]];
 			int     v       = atoms[slot_atoms[s][1]];
 
+			// dr is stored from the lower to the higher local index; sign turns it into the
+			// vector from u to v. The stress is quadratic in dr and needs no sign.
+
 			for (int idx = 0; idx < CHDIM; idx++)
 			{
 				f[u][idx] += sign * fscalar * dr[idx];
@@ -2762,6 +2874,9 @@ void PairCHIMES::compute_fastmb(int nbody)
 		double batch_energy[chimesFF::fastmb_lanes];
 		double batch_deriv[chimesFF::fastmb_lanes * 6];
 
+		// Evaluate the waiting clusters of one key (at most "lanes") in one tree sweep, then
+		// apply forces and tallies cluster by cluster
+
 		auto sweep_batch = [&](int key)
 		{
 			std::vector<int> & batch = fastmb_batches[key];
@@ -2791,6 +2906,9 @@ void PairCHIMES::compute_fastmb(int nbody)
 
 			int key = chimes_calculator.fastmb_cluster_key(nbody, typ_idxs);
 
+			// Clusters with a pair beyond its cutoff are dropped here, so every lane of a batch
+			// holds a cluster that interacts
+
 			if (!chimes_calculator.fastmb_cluster_active(nbody, key, pair_idxs))
 				continue;
 
@@ -2806,6 +2924,8 @@ void PairCHIMES::compute_fastmb(int nbody)
 	}
 	else
 	{
+		// "nosimd": one scalar tree sweep per cluster; returns false for an inactive cluster
+
 		for (int c = 0; c < clusters.size(); c++)
 		{
 			const int *atoms = clusters[c].data();
@@ -2868,6 +2988,10 @@ void PairCHIMES::compute_fastmb_4B_reuse()
 	int typ_idxs[4];
 	int pair_idxs[6];
 
+	// Step 1: keep the tetrahedra whose six pairs are all inside their cutoffs, one list per
+	// type key. The neighbor list is ordered by (i, j, k, l), and appending in list order keeps
+	// that order inside each key, which is the order the kernel needs to find its runs.
+
 	for (int c = 0; c < neighborlist_4mers.size(); c++)
 	{
 		const int *atoms = neighborlist_4mers[c].data();
@@ -2894,6 +3018,9 @@ void PairCHIMES::compute_fastmb_4B_reuse()
 		if (nclusters == 0)
 			continue;
 
+		// Step 2: flat arrays of the atoms and pair indices of this key's tetrahedra, then one
+		// kernel call for the key. The kernel adds to energy and to fastmb_pair_deriv.
+
 		fastmb_4b_atoms    .resize(4*nclusters);
 		fastmb_4b_pair_idxs.resize(6*nclusters);
 
@@ -2911,9 +3038,13 @@ void PairCHIMES::compute_fastmb_4B_reuse()
 		chimes_calculator.fastmb_compute_4B_reuse(key, nclusters, fastmb_4b_atoms.data(), fastmb_4b_pair_idxs.data(), fastmb_pair_deriv.data(), energy);
 	}
 
-	// Forces and virial, once per pair, from the accumulated dE/dr
+	// Step 3: forces and virial, once per pair, from the accumulated dE/dr
 
 	double stress[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+	// One force update per pair instead of one per pair per cluster. dr is the stored vector
+	// from fastmb_pair_i to fastmb_pair_j, so no direction bit is needed here. Pairs that
+	// received nothing (beyond the cutoffs) are skipped.
 
 	for (int p = 0; p < npairs_registered; p++)
 	{
@@ -2940,6 +3071,9 @@ void PairCHIMES::compute_fastmb_4B_reuse()
 		stress[4] -= fscalar * dr[1] * dr[2];	// yz tensor component
 		stress[5] -= fscalar * dr[2] * dr[2];	// zz tensor component
 	}
+
+	// One tally call with the summed energy and virial (atom list is a placeholder, as in
+	// compute_fastmb_3B_reuse)
 
 	if (evflag && !neighborlist_4mers.empty())
 	{
