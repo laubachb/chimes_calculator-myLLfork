@@ -21,6 +21,7 @@
 #include<array>
 #ifdef FASTMB
 #include<cstdint>
+#include<cstring>
 #endif
 
 #define pi 3.14159265359
@@ -744,11 +745,38 @@ public:
     // per triangle, and only the three l-side modes per tetrahedron; derivatives return up the same
     // tree. Runs are found from consecutive clusters with equal (i,j) and (i,j,k), so any list
     // order is correct; the bitset enumeration produces maximal runs.
+    //
+    // Pair-level symmetry: when the last two atoms of a cluster type have the same element, the
+    // tensor is unchanged by exchanging k and l, so the table contracted over the ij mode is
+    // symmetric in the index pairs (ik,jk) and (il,jl). Only the upper triangle is contracted and
+    // the lower one is copied; the ij derivative uses the same triangle of the symmetrized adjoint.
 
-    string fastmb_init_4B_reuse();                                          // Builds the dense tensors; returns "" or why the 4-body term cannot use hierarchical reuse
+    string fastmb_init_4B_reuse(bool use_symmetry = true);                  // Builds the dense tensors; returns "" or why the 4-body term cannot use hierarchical reuse. use_symmetry: see fastmb_4b_symmetric
     void   fastmb_compute_4B_reuse(int key, int nclusters, const int *atoms, const int *pair_idxs, double *pair_deriv, double & energy); // nclusters active clusters of one key in list order (atoms[4c+a], pair_idxs[6c+s]); adds the energy and dE/dr of every pair to pair_deriv[pair idx]
     size_t fastmb_4B_reuse_bytes();                                         // Bytes held by the dense tensors and scratch (for reporting)
     void   fastmb_4B_reuse_counts(long long counts[3]);                     // (i,j) runs, triangles and tetrahedra processed so far (for reporting)
+
+    // Pair-level reuse for the 3-body term. With the coefficient tensor of a cluster type held densely
+    // as C[ij][ik][jk], the ij mode is contracted once for all triangles (i,j,k) on the pair (i,j):
+    // M = sum_a X_ij[a] C[a] and Md = sum_a D_ij[a] C[a]. A triangle then needs three matrix-vector
+    // products: E = x_ik.M.x_jk, dE/dr_ik = d_ik.M.x_jk, dE/dr_jk = x_ik.M.d_jk, dE/dr_ij = x_ik.Md.x_jk.
+    // The matrices are rebuilt whenever the ij pair or the cluster type changes between consecutive
+    // triangles, so any list order is correct; the bitset enumeration lists the triangles of one
+    // (i,j) consecutively. Inactive triangles are skipped here.
+
+    string fastmb_init_3B_reuse();                                          // Builds the dense tensors; returns "" or why the 3-body term cannot use pair-level reuse
+    void   fastmb_compute_3B_reuse(int ntriangles, const int *keys, const int *pair_idxs, double *pair_deriv, double & energy); // keys[t]: cluster key of triangle t in its atom order; pair_idxs[3t+s]: pair index of slots ij, ik, jk; adds the energy and dE/dr of every pair to pair_deriv[pair idx]
+    size_t fastmb_3B_reuse_bytes();                                         // Bytes held by the dense tensors and scratch (for reporting)
+    void   fastmb_3B_reuse_counts(long long counts[2]);                     // Pair matrices built and triangles evaluated so far (for reporting)
+
+    // Two-body term in SIMD batches. Pairs of one pair type are evaluated fastmb_lanes at a time:
+    // the Morse variable, the Chebyshev recurrences and the cutoff function run across the lanes.
+    // The arithmetic is that of compute_2B. Pairs in the penalty region or below the inner cutoff
+    // are not batched (fastmb_2B_range returns false); the caller passes them to compute_2B, which
+    // also keeps the warnings and the badness flag.
+
+    void   fastmb_2B_range(int pair_typ, double & batch_min, double & outer_cutoff); // Distances batch_min <= dx < outer_cutoff can be batched
+    void   fastmb_compute_2B_batch(int pair_typ, int npairs, const double *dx, double *energy, double *deriv); // Energy and dE/dr of up to fastmb_lanes pairs of one pair type, all inside the batch range
 #endif
 
 private:
@@ -846,6 +874,7 @@ private:
 
     int                            fastmb_4b_nbasis;        // Basis functions per slot held densely (largest 4-body power + 1), 0 if not in use
     vector<chimesFastMBAlignedBuffer> fastmb_4b_dense;      // [cluster key] dense coefficient tensor in face-first slot order
+    vector<char>                   fastmb_4b_symmetric;     // [cluster key] the tensor is unchanged when atoms k and l are exchanged (ik <-> il, jk <-> jl); then half of the (i,j)-level table is computed and mirrored
     chimesFastMBAlignedBuffer      fastmb_4b_T1;            // Scratch: tensor contracted over the ij mode
     chimesFastMBAlignedBuffer      fastmb_4b_W2;            // Scratch: adjoint accumulated over a (i,j) run
     chimesFastMBAlignedBuffer      fastmb_4b_T2;            // Scratch: contracted over ij and ik
@@ -854,6 +883,26 @@ private:
     chimesFastMBAlignedBuffer      fastmb_4b_V;             // Scratch: triangle gradient
     long long                      fastmb_4b_counts[3];     // (i,j) runs, triangles, tetrahedra processed
 
+    // Pair-level reuse for the 3-body term
+
+    int                            fastmb_3b_nbasis;        // Basis functions per slot held densely (largest 3-body power + 1), 0 if not in use
+    int                            fastmb_3b_stride;        // Row length of the dense tensors and matrices: nbasis rounded up to a multiple of 8, zero padded
+    vector<chimesFastMBAlignedBuffer> fastmb_3b_dense;      // [cluster key] dense coefficient tensor; entry [ij = a][ik = b][jk = c] at [chunk][a][lane] with b*fastmb_3b_stride + c = 8*chunk + lane
+    chimesFastMBAlignedBuffer      fastmb_3b_M;             // Scratch: tensor contracted with the ij polynomials
+    chimesFastMBAlignedBuffer      fastmb_3b_Md;            // Scratch: tensor contracted with the ij polynomial derivatives
+    long long                      fastmb_3b_counts[2];     // Pair matrices built, triangles evaluated
+
+    template <int NP> void fastmb_3B_reuse_run(int ntriangles, const int *keys, const int *pair_idxs, double *pair_deriv, double & energy);
+
+    // Two-body term in SIMD batches
+
+    int                            fastmb_2b_norder;        // Chebyshev polynomials per pair type held densely (2-body order + 1)
+    vector<double>                 fastmb_2b_coeff;         // [pair type*norder + n] coefficient of T_n
+    vector<double>                 fastmb_2b_coeff_n;       // [pair type*norder + n] n times the coefficient of T_n
+    vector<double>                 fastmb_2b_x_avg;         // [pair type] centre of the Morse variable range
+    vector<double>                 fastmb_2b_x_diff;        // [pair type] half-width of the Morse variable range
+
+    void fastmb_init_2B();
     void fastmb_init_variants(int nbody, chimesFastMBVariants & variants);
     template <int NA> void fastmb_4B_reuse_run(int key, int nclusters, const int *atoms, const int *pair_idxs, double *pair_deriv, double & energy);
     void fastmb_fill_cache_one(chimesFastMBCache & cache, const chimesFastMBVariants & variants, int pair_idx, int pair_typ, double dx);

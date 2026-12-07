@@ -88,6 +88,9 @@ namespace LAMMPS_NS
 			bool                fastmb_rips;            // Build cluster lists by bitset intersection (keyword norips: the nested loops of build_mb_neighlists)
 			bool                fastmb_hash_ownership;  // A cluster is owned by its atom with the smallest hashed tag (keyword orient tag: smallest tag)
 			bool                fastmb_4b_reuse;        // 4-body term by hierarchical reuse across clusters (keyword nok4: the SIMD tree sweep)
+			bool                fastmb_4b_symmetry;     // Hierarchical reuse uses the k <-> l symmetry of the (i,j)-level table (keyword nok4sym: full table)
+			bool                fastmb_3b_reuse;        // 3-body term by pair-level reuse across triangles (keyword nok3: the SIMD tree sweep)
+			bool                fastmb_2b_simd;         // 2-body term in SIMD batches per pair type (keyword no2bsimd: one compute_2B call per pair)
 			bool                fastmb_warned_self_image; // The fall-back to build_mb_neighlists has been reported once
 
 			std::vector<int>    fastmb_pair_i;          // [pair idx] local index of the first atom of a registered pair (i < j)
@@ -102,6 +105,15 @@ namespace LAMMPS_NS
 			std::vector<double> fastmb_pair_deriv;      // [pair idx] dE/dr accumulated by the hierarchical 4-body kernel
 			std::vector<int>    fastmb_4b_atoms;        // [cluster*4 + a] atoms of the active clusters of one key, list order
 			std::vector<int>    fastmb_4b_pair_idxs;    // [cluster*6 + slot] their slot pair indices
+			std::vector<int>    fastmb_3b_keys;         // [triangle, evaluation order] cluster key
+			std::vector<int>    fastmb_3b_pairs;        // [triangle*3 + slot] pair indices of the slots ij, ik, jk
+			std::vector<int>    fastmb_2b_pair_type;    // [type idx i*natmtyps + type idx j] ChIMES pair type
+			std::vector<double> fastmb_2b_batch_min;    // [pair type] smallest distance evaluated in a batch (below: compute_2B, which handles the penalty)
+			std::vector<double> fastmb_2b_outer;        // [pair type] outer cutoff
+			std::vector<int>    fastmb_2b_batch_count;  // [pair type] pairs waiting for a full SIMD batch
+			std::vector<int>    fastmb_2b_batch_atoms;  // [(pair type*lanes + lane)*2 + a] their atoms
+			std::vector<double> fastmb_2b_batch_r;      // [pair type*lanes + lane] their distances
+			std::vector<double> fastmb_2b_batch_dr;     // [(pair type*lanes + lane)*CHDIM + dim] their distance components, atom j minus atom i
 
 			// Benchmark instrumentation, printed at exit: phase timers (env CHIMES_TIMING=1) and the
 			// memory held by the many-body data structures (env CHIMES_MEMORY=1)
@@ -117,6 +129,9 @@ namespace LAMMPS_NS
 
 			bool   build_fastmb_neighlists();           // Cluster lists by bitset intersection; false if the box is too small (caller then uses build_mb_neighlists on every rank)
 			void   build_fastmb_pair_registry();        // Assigns pair indices to the pairs of the many-body neighbor lists
+			void   build_fastmb_3B_order();             // Cluster keys and slot pair indices of the triangles, grouped for the pair-level reuse
+			void   compute_fastmb_3B_reuse();           // 3-body forces, energy and virial by pair-level reuse
+			void   compute_fastmb_2B();                 // 1- and 2-body forces, energy and virial, 2-body pairs in SIMD batches
 			void   compute_fastmb(int nbody);           // 3- or 4-body forces, energy and virial from the pair cache
 			void   compute_fastmb_4B_reuse();           // 4-body forces, energy and virial by hierarchical reuse
 #endif

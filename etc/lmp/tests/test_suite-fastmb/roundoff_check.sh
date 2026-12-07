@@ -21,7 +21,7 @@ run() { # tag style data param rep
 check() { # name data param rep
     local name=$1 data=$2 param=$3 rep=$4
     run ${name}_default "chimesFF" $data $param $rep
-    for opts in "" "nosimd" "norips" "orient tag" "nok4" "nosimd norips orient tag nok4"; do
+    for opts in "" "nosimd" "norips" "orient tag" "nok4" "nok4sym" "nok3" "no2bsimd" "nosimd norips orient tag nok4 nok3 no2bsimd"; do
         local t=${name}_fastmb_$(echo "x $opts" | tr -d ' ')
         run $t "chimesFF fastmb $opts" $data $param $rep
         python3 roundoff_compare.py "$name fastmb $opts" log.${name}_default log.$t forces_${name}_default.dump forces_$t.dump || status=1

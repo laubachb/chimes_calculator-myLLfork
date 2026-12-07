@@ -6813,7 +6813,427 @@ string chimesFF::fastmb_init()
     fastmb_4b_dense.clear();
     fastmb_4b_counts[0] = fastmb_4b_counts[1] = fastmb_4b_counts[2] = 0;
 
+    fastmb_3b_nbasis = 0;
+    fastmb_3b_dense.clear();
+    fastmb_3b_counts[0] = fastmb_3b_counts[1] = 0;
+
+    fastmb_init_2B();
+
     return "";
+}
+
+string chimesFF::fastmb_init_3B_reuse()
+{
+    // Hold the 3-body coefficient tensor of every cluster type densely, each jk row padded with zeros
+    // to a multiple of 8 doubles, in the order the pair matrices are built in (see below), and
+    // allocate the two pair matrices.
+    // Returns an empty string on success, otherwise why the 3-body term keeps the tree sweep.
+
+    fastmb_3b_nbasis = 0;
+    fastmb_3b_dense.clear();
+
+    if (fastmb_variants_3b.order <= 0)
+        return "no 3-body term";
+
+    int nbasis = 0;
+
+    for (int t = 0; t < chimes_3b_params.size(); t++)
+        for (int c = 0; c < ncoeffs_3b[t]; c++)
+            for (int m = 0; m < 3; m++)
+                nbasis = max(nbasis, chimes_3b_powers[t][c][m] + 1);
+
+    if ((nbasis < 2) || (nbasis > 16))
+        return "3-body powers outside 1..15";
+
+    const int nkeys  = fastmb_ncluster_keys(3);
+    const int stride = (nbasis + 7) / 8 * 8;
+
+    fastmb_3b_dense.resize(nkeys);
+
+    for (int key = 0; key < nkeys; key++)
+    {
+        int trip_idx = atom_int_trip_map[key];
+
+        if (trip_idx < 0)
+            continue;
+
+        const vector<int> & mapped_pair_idx = pair_int_trip_map[key];
+        chimesFastMBAlignedBuffer & dense = fastmb_3b_dense[key];
+
+        dense.alloc((size_t)nbasis*nbasis*stride);
+
+        for (int c = 0; c < ncoeffs_3b[trip_idx]; c++)
+        {
+            const vector<int> & powers = chimes_3b_powers[trip_idx][c];
+
+            // Entry [a][b][c] is stored at [chunk][a][lane], where b*stride + c = 8*chunk + lane, so
+            // that one 8-wide piece of the pair matrices is contracted from consecutive memory
+
+            size_t row_pos = (size_t)powers[mapped_pair_idx[1]]*stride + powers[mapped_pair_idx[2]];
+            size_t linear  = ((row_pos/8)*nbasis + powers[mapped_pair_idx[0]])*8 + row_pos%8;
+
+            dense.p[linear] += chimes_3b_params[trip_idx][c];
+        }
+    }
+
+    fastmb_3b_M .alloc((size_t)nbasis*stride);
+    fastmb_3b_Md.alloc((size_t)nbasis*stride);
+
+    fastmb_3b_nbasis = nbasis;
+    fastmb_3b_stride = stride;
+
+    return "";
+}
+
+size_t chimesFF::fastmb_3B_reuse_bytes()
+{
+    size_t bytes = fastmb_3b_M.bytes() + fastmb_3b_Md.bytes();
+
+    for (int key = 0; key < fastmb_3b_dense.size(); key++)
+        bytes += fastmb_3b_dense[key].bytes();
+
+    return bytes;
+}
+
+void chimesFF::fastmb_3B_reuse_counts(long long counts[2])
+{
+    counts[0] = fastmb_3b_counts[0];
+    counts[1] = fastmb_3b_counts[1];
+}
+
+void chimesFF::fastmb_compute_3B_reuse(int ntriangles, const int *keys, const int *pair_idxs, double *pair_deriv, double & energy)
+{
+    if (fastmb_3b_stride == 8)
+        fastmb_3B_reuse_run<8>(ntriangles, keys, pair_idxs, pair_deriv, energy);
+    else
+        fastmb_3B_reuse_run<16>(ntriangles, keys, pair_idxs, pair_deriv, energy);
+}
+
+template <int NP>
+void chimesFF::fastmb_3B_reuse_run(int ntriangles, const int *keys, const int *pair_idxs, double *pair_deriv, double & energy)
+{
+    // NP = row length (basis functions per slot rounded up to a multiple of 8). Slots of pair_idxs:
+    // 0 ij, 1 ik, 2 jk.
+
+    const int nbasis = fastmb_3b_nbasis;
+    const int norder = fastmb_variants_3b.order + 1;
+    const int nvar   = fastmb_cache_3b.nvariants;
+
+    const int    *offset = fastmb_cache_3b.offset.data();
+    const double *data   = fastmb_cache_3b.data.data();
+
+    double *M  = fastmb_3b_M.p;
+    double *Md = fastmb_3b_Md.p;
+
+    double    energy_sum = 0.0;
+    long long nmatrices  = 0;
+    long long nevaluated = 0;
+    int       run_begin  = 0;
+
+    while (run_begin < ntriangles)
+    {
+        // A run of triangles of one type on one pair (i,j)
+
+        const int key  = keys[run_begin];
+        const int p_ij = pair_idxs[3*run_begin];
+
+        int run_end = run_begin + 1;
+
+        while ((run_end < ntriangles) && (pair_idxs[3*run_end] == p_ij) && (keys[run_end] == key))
+            run_end++;
+
+        const double *dense = fastmb_3b_dense[key].p;
+
+        if (dense != nullptr)
+        {
+            const int *slot_variant = fastmb_variants_3b.slot_variant[key].data();
+            const int  off_ij       = offset[(size_t)p_ij*nvar + slot_variant[0]];
+
+            bool   built = false;
+            double G_ij  = 0.0;
+
+            for (int q = run_begin; (q < run_end) && (off_ij >= 0); q++)
+            {
+                const int p_ik   = pair_idxs[3*q+1];
+                const int p_jk   = pair_idxs[3*q+2];
+                const int off_ik = offset[(size_t)p_ik*nvar + slot_variant[1]];
+                const int off_jk = offset[(size_t)p_jk*nvar + slot_variant[2]];
+
+                if ((off_ik < 0) || (off_jk < 0))
+                    continue;
+
+                if (!built)
+                {
+                    // Contract the ij mode: M[b][c] = sum_a X_ij[a] C[a][b][c], Md with D_ij. Each
+                    // 8-wide piece of M and Md is accumulated over a and stored once.
+
+                    const double *x_ij = data + off_ij;
+                    const double *d_ij = x_ij + norder;
+                    const int     nrow = nbasis*NP;
+
+                    for (int r = 0; r < nrow; r += 8)
+                    {
+                        const double *dense_r = dense + (size_t)r*nbasis;
+
+                        alignas(64) double m[8], md[8];
+
+                        for (int l = 0; l < 8; l++)
+                        {
+                            m[l]  = 0.0;
+                            md[l] = 0.0;
+                        }
+
+                        for (int a = 0; a < nbasis; a++)
+                        {
+                            const double xa = x_ij[a];
+                            const double da = d_ij[a];
+
+                            #pragma omp simd
+                            for (int l = 0; l < 8; l++)
+                            {
+                                m[l]  += xa * dense_r[8*a + l];
+                                md[l] += da * dense_r[8*a + l];
+                            }
+                        }
+
+                        for (int l = 0; l < 8; l++)
+                        {
+                            M[r + l]  = m[l];
+                            Md[r + l] = md[l];
+                        }
+                    }
+
+                    built = true;
+                    nmatrices++;
+                }
+
+                nevaluated++;
+
+                const double *x_ik = data + off_ik;
+                const double *d_ik = x_ik + norder;
+                const double *x_jk = data + off_jk;
+                const double *d_jk = x_jk + norder;
+
+                // u = M^T x_ik, t = M^T d_ik, ud = Md^T x_ik; then E = u.x_jk, dE/dr_jk = u.d_jk,
+                // dE/dr_ik = t.x_jk, dE/dr_ij = ud.x_jk
+
+                alignas(64) double u[NP], t[NP], ud[NP], xc[NP], dc[NP];
+
+                for (int c = 0; c < NP; c++)
+                {
+                    u[c]  = 0.0;
+                    t[c]  = 0.0;
+                    ud[c] = 0.0;
+                    xc[c] = (c < nbasis) ? x_jk[c] : 0.0;
+                    dc[c] = (c < nbasis) ? d_jk[c] : 0.0;
+                }
+
+                for (int b = 0; b < nbasis; b++)
+                {
+                    // Not restrict-qualified: the rows were written through M and Md in this run, and
+                    // block-scope restrict pointers into them let the compiler read them stale
+                    const double *M_b  = M  + b*NP;
+                    const double *Md_b = Md + b*NP;
+                    const double  xb   = x_ik[b];
+                    const double  db   = d_ik[b];
+
+                    #pragma omp simd
+                    for (int c = 0; c < NP; c++)
+                    {
+                        u[c]  += xb * M_b[c];
+                        t[c]  += db * M_b[c];
+                        ud[c] += xb * Md_b[c];
+                    }
+                }
+
+                double e = 0.0, g_ik = 0.0, g_jk = 0.0, g_ij = 0.0;
+
+                #pragma omp simd reduction(+:e,g_ik,g_jk,g_ij)
+                for (int c = 0; c < NP; c++)
+                {
+                    e    += u[c]  * xc[c];
+                    g_jk += u[c]  * dc[c];
+                    g_ik += t[c]  * xc[c];
+                    g_ij += ud[c] * xc[c];
+                }
+
+                energy_sum += e;
+                G_ij       += g_ij;
+
+                pair_deriv[p_ik] += g_ik;
+                pair_deriv[p_jk] += g_jk;
+            }
+
+            if (built)
+                pair_deriv[p_ij] += G_ij;
+        }
+
+        run_begin = run_end;
+    }
+
+    fastmb_3b_counts[0] += nmatrices;
+    fastmb_3b_counts[1] += nevaluated;
+
+    energy += energy_sum;
+}
+
+void chimesFF::fastmb_init_2B()
+{
+    // Dense 2-body coefficients by Chebyshev index (compute_2B multiplies coefficient c by
+    // Tn[pows[c]+1]) and the constants of the Morse variable of every pair type
+
+    const int npairs = chimes_2b_params.size();
+
+    fastmb_2b_norder = poly_orders[0] + 1;
+
+    fastmb_2b_coeff  .assign((size_t)npairs*fastmb_2b_norder, 0.0);
+    fastmb_2b_coeff_n.assign((size_t)npairs*fastmb_2b_norder, 0.0);
+    fastmb_2b_x_avg  .assign(npairs, 0.0);
+    fastmb_2b_x_diff .assign(npairs, 0.0);
+
+    for (int p = 0; p < npairs; p++)
+    {
+        for (int c = 0; c < ncoeffs_2b[p]; c++)
+        {
+            int n = chimes_2b_pows[p][c] + 1;
+
+            fastmb_2b_coeff  [(size_t)p*fastmb_2b_norder + n] += chimes_2b_params[p][c];
+            fastmb_2b_coeff_n[(size_t)p*fastmb_2b_norder + n] += chimes_2b_params[p][c] * n;
+        }
+
+        // As in set_cheby_polys
+
+        double x_min = exp(-1*chimes_2b_cutoff[p][0]/morse_var[p]);
+        double x_max = exp(-1*chimes_2b_cutoff[p][1]/morse_var[p]);
+
+        fastmb_2b_x_avg [p] =  0.5 * (x_max + x_min);
+        fastmb_2b_x_diff[p] = -0.5 * (x_max - x_min);
+    }
+}
+
+void chimesFF::fastmb_2B_range(int pair_typ, double & batch_min, double & outer_cutoff)
+{
+    // get_penalty acts for dx - penalty_params[0] < inner cutoff; set_cheby_polys changes form below
+    // the inner cutoff. Both are left to compute_2B.
+
+    batch_min    = chimes_2b_cutoff[pair_typ][0] + max(penalty_params[0], 0.0);
+    outer_cutoff = chimes_2b_cutoff[pair_typ][1];
+
+    if (fastmb_2b_norder < 2)    // No polynomial to batch
+        batch_min = outer_cutoff;
+}
+
+void chimesFF::fastmb_compute_2B_batch(int pair_typ, int npairs, const double *dx, double *energy, double *deriv)
+{
+    // Energy and dE/dr of up to fastmb_lanes pairs of one pair type, as compute_2B evaluates them:
+    // E = fcut(r) sum_n c_n T_n(x(r)), with dT_n/dr = n U_{n-1}(x) dx/dr. Lanes beyond npairs repeat
+    // the last pair and their results are discarded.
+
+    const int     norder  = fastmb_2b_norder;
+    const double *coeff   = &fastmb_2b_coeff  [(size_t)pair_typ*norder];
+    const double *coeff_n = &fastmb_2b_coeff_n[(size_t)pair_typ*norder];
+    const double  morse   = morse_var[pair_typ];
+    const double  x_avg   = fastmb_2b_x_avg[pair_typ];
+    const double  x_diff  = fastmb_2b_x_diff[pair_typ];
+    const double  outer   = chimes_2b_cutoff[pair_typ][1];
+
+    alignas(64) double r[fastmb_lanes], x2[fastmb_lanes], dx_dr[fastmb_lanes];
+    alignas(64) double t0[fastmb_lanes], t1[fastmb_lanes], u0[fastmb_lanes], u1[fastmb_lanes];
+    alignas(64) double sum_t[fastmb_lanes], sum_d[fastmb_lanes], fcut[fastmb_lanes], fcutderiv[fastmb_lanes];
+
+    for (int w = 0; w < fastmb_lanes; w++)
+        r[w] = dx[(w < npairs) ? w : npairs-1];
+
+    // Morse variable and the first two polynomials of each kind
+
+    const double c1 = coeff[1];
+
+    #pragma omp simd
+    for (int w = 0; w < fastmb_lanes; w++)
+    {
+        double exprlen = exp(-1*r[w]/morse);
+        double x       = (exprlen - x_avg)/x_diff;
+
+        dx_dr[w] = (-exprlen/morse)/x_diff;
+        x2[w]    = 2.0 * x;
+        t0[w]    = 1.0;
+        t1[w]    = x;
+        u0[w]    = 1.0;
+        u1[w]    = 2.0 * x;
+        sum_t[w] = c1 * x;
+        sum_d[w] = c1;
+    }
+
+    // Recurrences: t1 = T_{n-1}, u1 = U_{n-1} on entry to step n
+
+    for (int n = 2; n < norder; n++)
+    {
+        const double cn = coeff[n], cn_n = coeff_n[n];
+
+        #pragma omp simd
+        for (int w = 0; w < fastmb_lanes; w++)
+        {
+            double t2 = x2[w] * t1[w] - t0[w];
+            double u2 = x2[w] * u1[w] - u0[w];
+
+            sum_t[w] += cn   * t2;
+            sum_d[w] += cn_n * u1[w];
+
+            t0[w] = t1[w];
+            t1[w] = t2;
+            u0[w] = u1[w];
+            u1[w] = u2;
+        }
+    }
+
+    // Cutoff function, as in get_fcut (every lane has r < outer)
+
+    if (fcut_type == fcutType::CUBIC)
+    {
+        #pragma omp simd
+        for (int w = 0; w < fastmb_lanes; w++)
+        {
+            double fcut0 = 1.0 - r[w]/outer;
+
+            fcut[w]      = fcut0 * fcut0 * fcut0;
+            fcutderiv[w] = fcut0 * fcut0 * (-1.0 * 3.0 / outer);
+        }
+    }
+    else
+    {
+        const double thresh = outer - fcut_var*outer;
+
+        bool any_inside = false;
+
+        for (int w = 0; w < fastmb_lanes; w++)
+        {
+            fcut[w]      = 1.0;
+            fcutderiv[w] = 0.0;
+            any_inside   = any_inside || !(r[w] < thresh);
+        }
+
+        if (any_inside && (fcut_type == fcutType::TERSOFF))
+        {
+            const double fcut0_deriv = pi / (outer - thresh);
+
+            #pragma omp simd
+            for (int w = 0; w < fastmb_lanes; w++)
+            {
+                double fcut0  = (r[w] - thresh) / (outer - thresh) * pi + pi/2.0;
+                double smooth = 0.5 + 0.5 * sin(fcut0);
+                double slope  = 0.5 * cos(fcut0) * fcut0_deriv;
+
+                fcut[w]      = (r[w] < thresh) ? 1.0 : smooth;
+                fcutderiv[w] = (r[w] < thresh) ? 0.0 : slope;
+            }
+        }
+    }
+
+    for (int w = 0; w < npairs; w++)
+    {
+        energy[w] = fcut[w] * sum_t[w];
+        deriv[w]  = fcut[w] * dx_dr[w] * sum_d[w] + fcutderiv[w] * sum_t[w];
+    }
 }
 
 void chimesFF::fastmb_init_variants(int nbody, chimesFastMBVariants & variants)
@@ -7024,7 +7444,7 @@ bool chimesFF::fastmb_compute_cluster(int nbody, int key, const int *pair_idxs, 
     return true;
 }
 
-string chimesFF::fastmb_init_4B_reuse()
+string chimesFF::fastmb_init_4B_reuse(bool use_symmetry)
 {
     // Hold the 4-body coefficient tensor of every cluster type densely, in the face-first slot
     // order [ij ik jk | il jl kl], and allocate the scratch of the hierarchical kernel. Returns an
@@ -7032,6 +7452,7 @@ string chimesFF::fastmb_init_4B_reuse()
 
     fastmb_4b_nbasis = 0;
     fastmb_4b_dense.clear();
+    fastmb_4b_symmetric.clear();
 
     if (fastmb_variants_4b.order <= 0)
         return "no 4-body term";
@@ -7051,6 +7472,7 @@ string chimesFF::fastmb_init_4B_reuse()
     const size_t n6 = (size_t)nbasis*nbasis*nbasis*nbasis*nbasis*nbasis;
 
     fastmb_4b_dense.resize(nkeys);
+    fastmb_4b_symmetric.assign(nkeys, 0);
 
     for (int key = 0; key < nkeys; key++)
     {
@@ -7073,6 +7495,23 @@ string chimesFF::fastmb_init_4B_reuse()
 
             dense.p[linear] += chimes_4b_params[quad_idx][c];
         }
+
+        // Exchange of atoms k and l: entry [ij][ik jk][il jl][kl] against [ij][il jl][ik jk][kl].
+        // Only exact equality allows the mirrored table.
+
+        // Measured: a gain for 4 or more basis functions per slot, a loss for 3 (rows too short)
+
+        const size_t n2 = (size_t)nbasis*nbasis;
+        bool symmetric = use_symmetry && (nbasis >= 4);
+
+        for (size_t a = 0; (a < nbasis) && symmetric; a++)
+            for (size_t bc = 0; (bc < n2) && symmetric; bc++)
+                for (size_t de = bc+1; (de < n2) && symmetric; de++)
+                    for (size_t f = 0; f < nbasis; f++)
+                        if (dense.p[((a*n2 + bc)*n2 + de)*nbasis + f] != dense.p[((a*n2 + de)*n2 + bc)*nbasis + f])
+                            symmetric = false;
+
+        fastmb_4b_symmetric[key] = symmetric;
     }
 
     fastmb_4b_T1.alloc(n6/nbasis);
@@ -7130,6 +7569,8 @@ void chimesFF::fastmb_4B_reuse_run(int key, int nclusters, const int *atoms, con
     const int                 norder = fastmb_variants_4b.order + 1;
     const vector<int>       & slot_variant = fastmb_variants_4b.slot_variant[key];
 
+    const bool symmetric = fastmb_4b_symmetric[key];
+
     const double *__restrict dense = fastmb_4b_dense[key].p;
     double *__restrict T1 = fastmb_4b_T1.p;
     double *__restrict W2 = fastmb_4b_W2.p;
@@ -7163,19 +7604,50 @@ void chimesFF::fastmb_4B_reuse_run(int key, int nclusters, const int *atoms, con
         const double *x_ij      = X(run_pairs[0], 0);
 
         for (int i = 0; i < N5; i++)
-        {
-            T1[i] = 0.0;
             W2[i] = 0.0;
-        }
 
-        for (int a = 0; a < NA; a++)
+        if (symmetric)
         {
-            const double            xa     = x_ij[a];
-            const double *__restrict dense_a = dense + (size_t)a*N5;
+            // T1[bc][de][f] = T1[de][bc][f]: contract the rows de >= bc, then copy them to de < bc
 
-            #pragma omp simd
+            for (int bc = 0; bc < N2; bc++)
+            {
+                const int begin = bc*N3 + bc*NA;
+                const int end   = (bc+1)*N3;
+
+                #pragma omp simd
+                for (int i = begin; i < end; i++)
+                    T1[i] = 0.0;
+
+                for (int a = 0; a < NA; a++)
+                {
+                    const double            xa     = x_ij[a];
+                    const double *__restrict dense_a = dense + (size_t)a*N5;
+
+                    #pragma omp simd
+                    for (int i = begin; i < end; i++)
+                        T1[i] += xa * dense_a[i];
+                }
+            }
+
+            for (int bc = 1; bc < N2; bc++)
+                for (int de = 0; de < bc; de++)
+                    memcpy(&T1[bc*N3 + de*NA], &T1[de*N3 + bc*NA], NA*sizeof(double));
+        }
+        else
+        {
             for (int i = 0; i < N5; i++)
-                T1[i] += xa * dense_a[i];
+                T1[i] = 0.0;
+
+            for (int a = 0; a < NA; a++)
+            {
+                const double            xa     = x_ij[a];
+                const double *__restrict dense_a = dense + (size_t)a*N5;
+
+                #pragma omp simd
+                for (int i = 0; i < N5; i++)
+                    T1[i] += xa * dense_a[i];
+            }
         }
 
         int face_begin = run_begin;
@@ -7343,16 +7815,62 @@ void chimesFF::fastmb_4B_reuse_run(int key, int nclusters, const int *atoms, con
 
         double G_ij = 0.0;
 
-        for (int a = 0; a < NA; a++)
+        if (symmetric)
         {
-            const double *__restrict dense_a = dense + (size_t)a*N5;
-            double acc = 0.0;
+            // dense[a][bc][de][f] = dense[a][de][bc][f]: fold the adjoint onto the rows de >= bc
 
-            #pragma omp simd reduction(+:acc)
-            for (int i = 0; i < N5; i++)
-                acc += dense_a[i] * W2[i];
+            for (int bc = 0; bc < N2; bc++)
+            {
+                for (int de = bc+1; de < N2; de++)
+                {
+                    double lower[NA];
 
-            G_ij += x_ij[norder+a] * acc;
+                    memcpy(lower, &W2[de*N3 + bc*NA], NA*sizeof(double));
+
+                    for (int f = 0; f < NA; f++)
+                        W2[bc*N3 + de*NA + f] += lower[f];
+                }
+            }
+
+            double acc[NA];
+
+            for (int a = 0; a < NA; a++)
+                acc[a] = 0.0;
+
+            for (int bc = 0; bc < N2; bc++)
+            {
+                const int begin = bc*N3 + bc*NA;
+                const int end   = (bc+1)*N3;
+
+                for (int a = 0; a < NA; a++)
+                {
+                    const double *__restrict dense_a = dense + (size_t)a*N5;
+                    double acc_a = 0.0;
+
+                    #pragma omp simd reduction(+:acc_a)
+                    for (int i = begin; i < end; i++)
+                        acc_a += dense_a[i] * W2[i];
+
+                    acc[a] += acc_a;
+                }
+            }
+
+            for (int a = 0; a < NA; a++)
+                G_ij += x_ij[norder+a] * acc[a];
+        }
+        else
+        {
+            for (int a = 0; a < NA; a++)
+            {
+                const double *__restrict dense_a = dense + (size_t)a*N5;
+                double acc = 0.0;
+
+                #pragma omp simd reduction(+:acc)
+                for (int i = 0; i < N5; i++)
+                    acc += dense_a[i] * W2[i];
+
+                G_ij += x_ij[norder+a] * acc;
+            }
         }
 
         pair_deriv[run_pairs[0]] += G_ij;
