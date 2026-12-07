@@ -1,0 +1,31 @@
+########################################
+# Single point with per-atom energies and per-atom virials, with the default many-body evaluation or
+# with fastmb. Used by peratom_check.sh; variables: style, data, param_file, rep, tag
+#
+# Per-atom tallies take a separate route through fastmb: the 2-body batches tally pair by pair, and
+# the 3-body term is evaluated by the tree sweep instead of pair-level reuse on such steps.
+########################################
+
+units           real                          # Required for CHIMES pair style
+newton          on                            # Required for CHIMES pair style
+atom_style      atomic                        # Required for CHIMES pair style
+atom_modify     sort 0 0.0                    # Required for CHIMES pair style
+atom_modify     map array                     # Required for CHIMES pair style
+
+neighbor        1.0 bin
+neigh_modify    delay 0 every 1 check yes     # Required for CHIMES pair style
+
+read_data       ${data}
+replicate       ${rep} ${rep} ${rep}
+
+pair_style      ${style}
+pair_coeff      * * ${param_file}
+
+compute         e all pe/atom
+compute         s all stress/atom NULL
+
+thermo_style    custom step atoms pe press pxx pyy pzz pxy pxz pyz
+thermo_modify   format float %24.16g
+dump            d all custom 1 peratom_${tag}.dump id type fx fy fz c_e c_s[1] c_s[2] c_s[3] c_s[4] c_s[5] c_s[6]
+dump_modify     d sort id format float %24.16g
+run             0

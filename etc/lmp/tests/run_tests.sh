@@ -259,6 +259,38 @@ python3 ../../compare_logfiles.py ../expected_output/log.lammps log.lammps > com
 
 cd - > /dev/null 2>&1
 
+# Roundoff-level comparisons of fastmb with the default evaluation: energy, virial and forces for every
+# fastmb option (roundoff_check.sh), and per-atom energies and virials (peratom_check.sh). The full
+# output of each script goes to current_output/<script>.log. Lines that are not a PASS go to a compare.*
+# file, so these files are empty when every comparison passes, like the compare.log.lammps files.
+
+cd test_suite-fastmb
+
+for check in roundoff_check peratom_check
+do
+	echo "Running test: test_suite-fastmb/${check}.sh"
+	./${check}.sh $NP > current_output/${check}.log 2>&1
+	grep -v "^PASS\|check passed$" current_output/${check}.log > current_output/compare.${check}
+done
+
+cd - > /dev/null 2>&1
+
+# fastmb must step aside for a tabulated or decomposed 4-body term. This needs both options in one build.
+
+echo "Preparing a fresh installation with options TABULATION FASTMB."
+
+cd ..
+./install.sh TABULATION FASTMB
+cd - > /dev/null 2>&1
+
+cd test_suite-fastmb
+
+echo "Running test: test_suite-fastmb/tabulation_check.sh"
+./tabulation_check.sh $NP > current_output/tabulation_check.log 2>&1
+grep -v "^PASS\|check passed$" current_output/tabulation_check.log > current_output/compare.tabulation_check
+
+cd - > /dev/null 2>&1
+
 
 
 

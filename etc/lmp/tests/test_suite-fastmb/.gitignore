@@ -3,3 +3,5 @@
 /out.*
 /forces_*.dump
 /in.default.lammps
+/peratom_*.dump
+/current_tab/

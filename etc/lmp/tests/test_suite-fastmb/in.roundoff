@@ -1,6 +1,8 @@
 ########################################
 # Single-point energy, forces and virial with the default many-body evaluation or with fastmb.
-# Used by roundoff_check.sh; variables: style, data, param_file, rep, tag
+# Used by roundoff_check.sh; variables: style, data, param_file, rep, tag and, optionally, scale
+# (a factor applied to the cell and the coordinates; values below 1 compress the system so that some
+# pairs enter the penalty region or fall below the inner cutoff)
 ########################################
 
 units           real                          # Required for CHIMES pair style
@@ -14,6 +16,9 @@ neigh_modify    delay 0 every 1 check yes     # Required for CHIMES pair style
 
 read_data       ${data}
 replicate       ${rep} ${rep} ${rep}
+
+variable        scale index 1.0
+change_box      all x scale ${scale} y scale ${scale} z scale ${scale} remap
 
 pair_style      ${style}
 pair_coeff      * * ${param_file}
