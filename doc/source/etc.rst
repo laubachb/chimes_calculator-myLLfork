@@ -156,7 +156,7 @@ This pattern uses **hybrid ChIMES + MOMB** specifically to add **D2 dispersion c
 
 
 Compressed sparse fiber evaluation (csf)
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Installing with ``./install.sh CSF`` (which adds ``-DCHIMES_CSF`` to the compiler flags) compiles in the compressed sparse fiber (CSF) evaluation of the 2-, 3- and 4-body ChIMES terms, an exact and faster reorganization of the default evaluation, selected at run time by the keyword ``csf``. ``CSF`` can be given alone or together with one of the other install options, in either order, for example ``./install.sh TABULATION CSF``, ``./install.sh TABULATION_PROF CSF`` or ``./install.sh FINGERPRINT CSF``. Without the keyword, an executable built with ``CSF`` runs the default code.
 
@@ -205,13 +205,13 @@ For full speed compile with OpenMP SIMD and the target vector instruction set; t
 
 Time per MD step on one node with two Intel Xeon Platinum 8480+ processors (112 MPI ranks, Intel ``icpx`` 2024.2.1, AVX-512, 0.3 Angstrom skin, median of three runs):
 
-==============================  =======  ==============  =====================================  ===================  ========
-Model                           Atoms    Default (ms)    ``csf nok4 nok3 no2bsimd`` (ms)     ``csf`` (ms)      Speedup
-==============================  =======  ==============  =====================================  ===================  ========
-Carbon-2.0 Large (2+3+4-body)   12,800   17,359          114                                    28.5                 610x
-Carbon-2.0 Small (2+3+4-body)   102,400  684             50.3                                   29.3                 23x
-Water (2+3-body)                49,152   3,061           515                                    389                  7.9x
-==============================  =======  ==============  =====================================  ===================  ========
+=============================  =======  ============  ===============================  ============  =======
+Model                          Atoms    Default (ms)  ``csf nok4 nok3 no2bsimd`` (ms)  ``csf`` (ms)  Speedup
+=============================  =======  ============  ===============================  ============  =======
+Carbon-2.0 Large (2+3+4-body)  12,800   17,359        114                              28.5          610x
+Carbon-2.0 Small (2+3+4-body)  102,400  684           50.3                             29.3          23x
+Water (2+3-body)               49,152   3,061         515                              389           7.9x
+=============================  =======  ============  ===============================  ============  =======
 
 The fourth column is the evaluation without the three reuse and 2-body kernels (tree sweeps only). The speedup is the default time divided by the ``csf`` time. The gain grows with the number of 4-body coefficients and is smallest for models whose time is dominated by building the cluster lists.
 
