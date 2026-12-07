@@ -1,8 +1,8 @@
 ########################################
 # Single point with per-atom energies and per-atom virials, with the default many-body evaluation or
-# with fastmb. Used by peratom_check.sh; variables: style, data, param_file, rep, tag
+# with csf. Used by peratom_check.sh; variables: style, data, param_file, rep, tag
 #
-# Per-atom tallies take a separate route through fastmb: the 2-body batches tally pair by pair, and
+# Per-atom tallies take a separate route through csf: the 2-body batches tally pair by pair, and
 # the 3-body term is evaluated by the tree sweep instead of pair-level reuse on such steps.
 ########################################
 

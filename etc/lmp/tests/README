@@ -21,14 +21,14 @@ srun -n 36 ../exe/lmp_mpi_chimes -i in.lammps | tee out.lammps
 
 run_tests.sh finally reinstalls with "./install.sh TABULATION_PROF" (TABULATION plus 4-body subgraph reuse) and repeats all tests except the fingerprint test in current_output_sgr folders. Subgraph reuse only reorders the 4-body sums, so these runs must reproduce the same expected_output.
 
-* To run the fast many-body tests (test_suite-fastmb), you need to install using "./install.sh FASTMB". The folder holds four tests:
+* To run the CSF evaluation tests (test_suite-csf), you need to install using "./install.sh CSF". The folder holds four tests:
 
-  1. in.lammps (run by run_tests.sh like the other tests). Its expected output was generated with the default evaluation, so the test checks that "pair_style chimesFF fastmb" reproduces it.
+  1. in.lammps (run by run_tests.sh like the other tests). Its expected output was generated with the default evaluation, so the test checks that "pair_style chimesFF csf" reproduces it.
 
-  2. roundoff_check.sh [nprocs] [launcher]. Compares energy, virial and every force component between the default evaluation and each fastmb option (all kernels; nosimd; norips; orient tag; nok4; nok4sym; nok3; no2bsimd; all of them off) at the level of floating-point roundoff (relative tolerance 1e-10; 1e-15 to 1e-13 is expected). Cases: Carbon-2.0 Small (one element, 2+3+4-body), HN3 (two elements), Carbon-2.0 Large in a box small enough to contain periodic self-images, water (2+3-body only, cubic cutoff function) and a compressed Carbon-2.0 Small cell in which some pairs are in the penalty region. 45 comparisons.
+  2. roundoff_check.sh [nprocs] [launcher]. Compares energy, virial and every force component between the default evaluation and each csf option (all kernels; nosimd; norips; orient tag; nok4; nok4sym; nok3; no2bsimd; all of them off) at the level of floating-point roundoff (relative tolerance 1e-10; 1e-15 to 1e-13 is expected). Cases: Carbon-2.0 Small (one element, 2+3+4-body), HN3 (two elements), Carbon-2.0 Large in a box small enough to contain periodic self-images, water (2+3-body only, cubic cutoff function) and a compressed Carbon-2.0 Small cell in which some pairs are in the penalty region. 45 comparisons.
 
-  3. peratom_check.sh [nprocs] [launcher]. Compares per-atom energies and per-atom virials (compute pe/atom, compute stress/atom) between the default evaluation and fastmb. Steps with per-atom tallies do not use the pair-level and hierarchical reuse kernels, so they have a test of their own. 15 comparisons.
+  3. peratom_check.sh [nprocs] [launcher]. Compares per-atom energies and per-atom virials (compute pe/atom, compute stress/atom) between the default evaluation and csf. Steps with per-atom tallies do not use the pair-level and hierarchical reuse kernels, so they have a test of their own. 15 comparisons.
 
-  4. tabulation_check.sh [nprocs] [launcher]. Needs "./install.sh TABULATION FASTMB". Runs example-tabulate_4b_cpd_direct with and without the fastmb keyword and checks that fastmb reports that it is ignored for the decomposed 4-body term and that the thermodynamic output is identical.
+  4. tabulation_check.sh [nprocs] [launcher]. Needs "./install.sh TABULATION CSF". Runs example-tabulate_4b_cpd_direct with and without the csf keyword and checks that csf reports that it is ignored for the decomposed 4-body term and that the thermodynamic output is identical.
 
   Each script prints PASS or FAIL per comparison and exits with a non-zero status if any comparison fails. Use more than one MPI rank: some errors (for example inconsistent cluster ownership between ranks) only show up then. Set LMP to use an executable other than ../../exe/lmp_mpi_chimes. run_tests.sh runs all four and counts any FAIL line as a failure.

@@ -6524,14 +6524,14 @@ void chimesFF::compute_4B_from_triplet_reuse(const std::vector<double> & dx, con
 
     chimes_accumulate_4b_force_stress_from_scalars(dr, fs, force, stress);
 }
-#ifdef FASTMB
+#ifdef CHIMES_CSF
 
 ////////////////////////////////////////////////////////////////////////////////
-// Fast many-body evaluation (pair_style chimesFF fastmb)
+// Compressed sparse fiber (CSF) evaluation (pair_style chimesFF csf)
 ////////////////////////////////////////////////////////////////////////////////
 //
-// Everything from here to the closing #endif is compiled only with -DFASTMB and is used only when
-// the LAMMPS pair style is given the keyword "fastmb". compute_2B/compute_3B/compute_4B above are
+// Everything from here to the closing #endif is compiled only with -DCHIMES_CSF and is used only when
+// the LAMMPS pair style is given the keyword "csf". compute_2B/compute_3B/compute_4B above are
 // not modified. The functions below evaluate the same polynomial as those functions, term for
 // term, so results differ from them only by floating-point roundoff (the order of the additions).
 //
@@ -6540,21 +6540,21 @@ void chimesFF::compute_4B_from_triplet_reuse(const std::vector<double> & dx, con
 //   1. Chebyshev polynomials T_n and the cutoff function are computed for every pair of every
 //      cluster. A pair belongs to many clusters, so the same polynomials are recomputed many
 //      times. Here they are computed once per pair and step and stored (the "pair cache",
-//      fastmb_fill_cache). Stored values are X_n = fcut*T_n and D_n = d(fcut*T_n)/dr.
+//      csf_fill_cache). Stored values are X_n = fcut*T_n and D_n = d(fcut*T_n)/dr.
 //
 //   2. The energy is a sum over coefficients c of coeff[c] * prod_m T_{power[c][m]}(pair m), and
 //      every term is formed from scratch. Here the terms are arranged in a tree by their powers
-//      (fastmb_build_tree), so a product shared by several terms is formed once (fastmb_sweep),
-//      and several clusters are evaluated together, one per SIMD lane (fastmb_sweep_batch).
+//      (csf_build_tree), so a product shared by several terms is formed once (csf_sweep),
+//      and several clusters are evaluated together, one per SIMD lane (csf_sweep_batch).
 //
 //   3. The "reuse" kernels go further for the 3- and 4-body terms: they store the coefficients
 //      as a dense tensor with one index per pair and contract one pair at a time. A partial
 //      contraction that depends only on a pair (i,j), or only on a triangle (i,j,k), is formed
 //      once and used by every cluster that contains that pair or triangle
-//      (fastmb_3B_reuse_run, fastmb_4B_reuse_run).
+//      (csf_3B_reuse_run, csf_4B_reuse_run).
 //
-//   4. The 2-body term is evaluated for fastmb_lanes pairs at a time with the Chebyshev
-//      recurrence written as SIMD loops (fastmb_compute_2B_batch).
+//   4. The 2-body term is evaluated for csf_lanes pairs at a time with the Chebyshev
+//      recurrence written as SIMD loops (csf_compute_2B_batch).
 //
 // All functions return dE/dr for each pair of the cluster ("distance derivatives"). The caller
 // (pair_chimes.cpp) adds the derivatives of all clusters that contain a pair and converts the
@@ -6565,7 +6565,7 @@ void chimesFF::compute_4B_from_triplet_reuse(const std::vector<double> & dx, con
 //             3-body: 0 ij, 1 ik, 2 jk.  4-body: 0 ij, 1 ik, 2 il, 3 jk, 4 jl, 5 kl.
 //   column    position of a pair in the parameter file for this cluster type. The map from slot
 //             to column is pair_int_trip_map[key] / pair_int_quad_map[key] (as in compute_3B).
-//   key       integer that encodes the ordered atom types of a cluster (fastmb_cluster_key).
+//   key       integer that encodes the ordered atom types of a cluster (csf_cluster_key).
 //   variant   one (pair type, inner cutoff, outer cutoff) combination. A pair needs one set of
 //             cached polynomials for each variant under which it can appear.
 //   pair_idx  index of a pair in the caller's pair registry; it addresses the pair cache.
@@ -6577,21 +6577,21 @@ namespace
     // become one path that forks where the powers first differ.
 
     template <int M>
-    chimesFastMBTree<M> fastmb_build_tree(const vector<vector<int> > & powers, const vector<double> & params, int ncoeffs)
+    chimesCSFTree<M> csf_build_tree(const vector<vector<int> > & powers, const vector<double> & params, int ncoeffs)
     {
-        typedef pair<array<unsigned char, M>, double> fastmb_term;
+        typedef pair<array<unsigned char, M>, double> csf_term;
 
-        // Layout of the tree (see chimesFastMBTree in chimesFF.h): level k holds one node for every
+        // Layout of the tree (see chimesCSFTree in chimesFF.h): level k holds one node for every
         // distinct prefix (power[0..k]) that occurs among the terms. tree.power[k][n] is the power
         // of node n at level k. The children of node n at level k are the nodes
         // tree.child[k][n] .. tree.child[k][n+1]-1 of level k+1 (a CSR-style index). Level M-1
         // nodes are the leaves, one per term, and tree.coeff[n] is the coefficient of leaf n.
 
-        chimesFastMBTree<M>  tree;
-        vector<fastmb_term>  terms(ncoeffs);
+        chimesCSFTree<M>  tree;
+        vector<csf_term>  terms(ncoeffs);
 
         // Copy each term as (power tuple, coefficient). unsigned char is enough: powers are
-        // bounded by fastmb_max_order.
+        // bounded by csf_max_order.
 
         for (int c = 0; c < ncoeffs; c++)
         {
@@ -6604,7 +6604,7 @@ namespace
         // Lexicographic sort by power tuple. After the sort, terms that share a prefix are
         // adjacent, so the tree can be written in one pass.
 
-        sort(terms.begin(), terms.end(), [](const fastmb_term & a, const fastmb_term & b) { return a.first < b.first; });
+        sort(terms.begin(), terms.end(), [](const csf_term & a, const csf_term & b) { return a.first < b.first; });
 
         for (int t = 0; t < terms.size(); t++)
         {
@@ -6654,7 +6654,7 @@ namespace
 
     //
     // The recursion over levels is written with templates (K = level, M = number of pairs) so
-    // that the compiler unrolls it into nested loops with fixed-size local arrays. fastmb_flag
+    // that the compiler unrolls it into nested loops with fixed-size local arrays. csf_flag
     // selects the leaf or the inner-node overload at compile time (C++11 has no "if constexpr").
     //
     // Why this gives the derivatives: a term is c * X_0 * X_1 * ... * X_{M-1}. Its derivative
@@ -6663,19 +6663,19 @@ namespace
     // subtree value with X_j replaced by D_j. A parent multiplies all of them by its own X, and
     // forms its own derivative by multiplying the summed child values by its own D.
 
-    template <bool B> struct fastmb_flag {};
+    template <bool B> struct csf_flag {};
 
     template <int K, int M>
-    struct fastmb_node
+    struct csf_node
     {
-        static inline void eval(const chimesFastMBTree<M> & tree, int n, const double *const *X, const double *const *D, double *out)
+        static inline void eval(const chimesCSFTree<M> & tree, int n, const double *const *X, const double *const *D, double *out)
         {
-            eval(tree, n, X, D, out, fastmb_flag<K == M-1>());
+            eval(tree, n, X, D, out, csf_flag<K == M-1>());
         }
 
         // A leaf: coefficient times the last slot's polynomial, and its derivative
 
-        static inline void eval(const chimesFastMBTree<M> & tree, int n, const double *const *X, const double *const *D, double *out, fastmb_flag<true>)
+        static inline void eval(const chimesCSFTree<M> & tree, int n, const double *const *X, const double *const *D, double *out, csf_flag<true>)
         {
             const int p = tree.power[M-1][n];
 
@@ -6686,7 +6686,7 @@ namespace
         // An inner node: sum the children, then multiply by this level's polynomial (value and all
         // deeper derivatives) or its derivative (this level's derivative)
 
-        static inline void eval(const chimesFastMBTree<M> & tree, int n, const double *const *X, const double *const *D, double *out, fastmb_flag<false>)
+        static inline void eval(const chimesCSFTree<M> & tree, int n, const double *const *X, const double *const *D, double *out, csf_flag<false>)
         {
             // acc[0] = sum of the child values; acc[j] (j >= 1) = sum of the child derivatives with
             // respect to level K+j
@@ -6700,7 +6700,7 @@ namespace
                 // The conditional in the template argument only stops the compiler from
                 // instantiating level M; at run time the child level is always K+1.
 
-                fastmb_node<(K < M-1 ? K+1 : K), M>::eval(tree, c, X, D, o);
+                csf_node<(K < M-1 ? K+1 : K), M>::eval(tree, c, X, D, o);
 
                 for (int j = 0; j < M-K; j++)
                     acc[j] += o[j];
@@ -6720,7 +6720,7 @@ namespace
     // Energy and derivatives of one cluster: sum the root subtrees
 
     template <int M>
-    inline void fastmb_sweep(const chimesFastMBTree<M> & tree, const double *const *X, const double *const *D, double & energy, double *deriv_by_column)
+    inline void csf_sweep(const chimesCSFTree<M> & tree, const double *const *X, const double *const *D, double & energy, double *deriv_by_column)
     {
         double acc[M+1] = {0};
 
@@ -6728,7 +6728,7 @@ namespace
         {
             double o[M+1];
 
-            fastmb_node<0, M>::eval(tree, n, X, D, o);
+            csf_node<0, M>::eval(tree, n, X, D, o);
 
             for (int j = 0; j <= M; j++)
                 acc[j] += o[j];
@@ -6746,83 +6746,83 @@ namespace
     // K..M-1, as out[(1+j)*W + lane]. Leaves are folded into their parent at level M-2.
 
     //
-    // The arithmetic is the same as in fastmb_node; every scalar there is an array of fastmb_W
+    // The arithmetic is the same as in csf_node; every scalar there is an array of csf_W
     // doubles here and every operation is a loop over the lanes marked "omp simd". The tree
     // (powers, children, coefficients) is the same for all lanes because all clusters in a batch
     // have the same type, so the traversal has no lane-dependent branches. The lane-minor layout
     // makes x[w], w = 0..W-1, contiguous, which is what the vector loads need.
 
-    const int fastmb_W = chimesFF::fastmb_lanes;
+    const int csf_W = chimesFF::csf_lanes;
 
     template <int K, int M>
-    struct fastmb_lane_node
+    struct csf_lane_node
     {
-        static inline void eval(const chimesFastMBTree<M> & tree, int n, const double *Xs, const double *Ds, int norder, double *out)
+        static inline void eval(const chimesCSFTree<M> & tree, int n, const double *Xs, const double *Ds, int norder, double *out)
         {
-            alignas(64) double acc[(M-K)*fastmb_W];
+            alignas(64) double acc[(M-K)*csf_W];
 
-            for (int i = 0; i < (M-K)*fastmb_W; i++)
+            for (int i = 0; i < (M-K)*csf_W; i++)
                 acc[i] = 0.0;
 
             // Sum the children into acc (leaf children at level M-2, inner children otherwise)
 
-            children(tree, n, Xs, Ds, norder, acc, fastmb_flag<K == M-2>());
+            children(tree, n, Xs, Ds, norder, acc, csf_flag<K == M-2>());
 
             // This node's polynomial and derivative for all lanes
 
             const int     p = tree.power[K][n];
-            const double *x = &Xs[(K*norder + p)*fastmb_W];
-            const double *d = &Ds[(K*norder + p)*fastmb_W];
+            const double *x = &Xs[(K*norder + p)*csf_W];
+            const double *d = &Ds[(K*norder + p)*csf_W];
 
             // Value and derivative with respect to this level, then the deeper derivatives
 
             #pragma omp simd
-            for (int w = 0; w < fastmb_W; w++)
+            for (int w = 0; w < csf_W; w++)
             {
                 out[w]          = x[w] * acc[w];
-                out[fastmb_W+w] = d[w] * acc[w];
+                out[csf_W+w] = d[w] * acc[w];
             }
 
             for (int j = 1; j < M-K; j++)
             {
                 #pragma omp simd
-                for (int w = 0; w < fastmb_W; w++)
-                    out[(1+j)*fastmb_W + w] = x[w] * acc[j*fastmb_W + w];
+                for (int w = 0; w < csf_W; w++)
+                    out[(1+j)*csf_W + w] = x[w] * acc[j*csf_W + w];
             }
         }
 
         // The children are leaves: two multiply-adds per leaf and lane
 
-        static inline void children(const chimesFastMBTree<M> & tree, int n, const double *Xs, const double *Ds, int norder, double *acc, fastmb_flag<true>)
+        static inline void children(const chimesCSFTree<M> & tree, int n, const double *Xs, const double *Ds, int norder, double *acc, csf_flag<true>)
         {
             for (int c = tree.child[K][n]; c < tree.child[K][n+1]; c++)
             {
                 const double  coeff = tree.coeff[c];
                 const int     p     = tree.power[M-1][c];
-                const double *x     = &Xs[((M-1)*norder + p)*fastmb_W];
-                const double *d     = &Ds[((M-1)*norder + p)*fastmb_W];
+                const double *x     = &Xs[((M-1)*norder + p)*csf_W];
+                const double *d     = &Ds[((M-1)*norder + p)*csf_W];
 
                 #pragma omp simd
-                for (int w = 0; w < fastmb_W; w++)
+                for (int w = 0; w < csf_W; w++)
                 {
                     acc[w]          += coeff * x[w];
-                    acc[fastmb_W+w] += coeff * d[w];
+                    acc[csf_W+w] += coeff * d[w];
                 }
             }
         }
 
         // The children are inner nodes
 
-        static inline void children(const chimesFastMBTree<M> & tree, int n, const double *Xs, const double *Ds, int norder, double *acc, fastmb_flag<false>)
+        static inline void children(const chimesCSFTree<M> & tree, int n, const double *Xs, const double *Ds, int norder, double *acc, csf_flag<false>)
         {
             for (int c = tree.child[K][n]; c < tree.child[K][n+1]; c++)
             {
-                alignas(64) double o[(M-K)*fastmb_W];
+                alignas(64) double o[(M-K)*csf_W];
 
-                fastmb_lane_node<(K < M-2 ? K+1 : K), M>::eval(tree, c, Xs, Ds, norder, o);
+                csf_lane_node<(K < M-2 ? K+1 : K), M>::eval(tree, c, Xs, Ds, norder, o);
 
                 #pragma omp simd
-                for (int i = 0; i < (M-K)*fastmb_W; i++)
+                for (int i = 0; i < (M-K)*csf_W; i++)
                     acc[i] += o[i];
             }
         }
@@ -6831,109 +6831,109 @@ namespace
     // Energies and derivatives (by column) of the clusters in the lanes
 
     template <int M>
-    inline void fastmb_sweep_batch(const chimesFastMBTree<M> & tree, const double *Xs, const double *Ds, int norder, double *energy, double *deriv_by_column)
+    inline void csf_sweep_batch(const chimesCSFTree<M> & tree, const double *Xs, const double *Ds, int norder, double *energy, double *deriv_by_column)
     {
-        alignas(64) double root[(M+1)*fastmb_W];
+        alignas(64) double root[(M+1)*csf_W];
 
-        for (int i = 0; i < (M+1)*fastmb_W; i++)
+        for (int i = 0; i < (M+1)*csf_W; i++)
             root[i] = 0.0;
 
         for (int n = 0; n < tree.nroots; n++)
         {
-            alignas(64) double o[(M+1)*fastmb_W];
+            alignas(64) double o[(M+1)*csf_W];
 
-            fastmb_lane_node<0, M>::eval(tree, n, Xs, Ds, norder, o);
+            csf_lane_node<0, M>::eval(tree, n, Xs, Ds, norder, o);
 
             #pragma omp simd
-            for (int i = 0; i < (M+1)*fastmb_W; i++)
+            for (int i = 0; i < (M+1)*csf_W; i++)
                 root[i] += o[i];
         }
 
         // Transpose from lane-minor (root) to one block of M derivatives per cluster
 
-        for (int w = 0; w < fastmb_W; w++)
+        for (int w = 0; w < csf_W; w++)
         {
             energy[w] = root[w];
 
             for (int m = 0; m < M; m++)
-                deriv_by_column[w*M + m] = root[(1+m)*fastmb_W + w];
+                deriv_by_column[w*M + m] = root[(1+m)*csf_W + w];
         }
     }
 }
 
-string chimesFF::fastmb_init()
+string chimesFF::csf_init()
 {
     // Tabulate the cutoff variant used by every slot of every 3- and 4-body cluster type, build the
     // coefficient tree of every cluster type, and size the scratch vectors. Returns an empty string on
-    // success, otherwise the reason this parameter file cannot be evaluated with fastmb.
+    // success, otherwise the reason this parameter file cannot be evaluated with csf.
 
-    fastmb_variants_3b = chimesFastMBVariants();
-    fastmb_variants_4b = chimesFastMBVariants();
+    csf_variants_3b = chimesCSFVariants();
+    csf_variants_4b = chimesCSFVariants();
 
     // Called once, after the parameter file has been read. poly_orders = {2-body, 3-body, 4-body}
     // orders; an order of 0 means the parameter file has no such term.
 
-    fastmb_variants_3b.order = (poly_orders.size() > 1) ? poly_orders[1] : 0;
-    fastmb_variants_4b.order = (poly_orders.size() > 2) ? poly_orders[2] : 0;
+    csf_variants_3b.order = (poly_orders.size() > 1) ? poly_orders[1] : 0;
+    csf_variants_4b.order = (poly_orders.size() > 2) ? poly_orders[2] : 0;
 
-    // The lane-batched sweep uses stack arrays sized by fastmb_max_order
+    // The lane-batched sweep uses stack arrays sized by csf_max_order
 
-    if ((fastmb_variants_3b.order > fastmb_max_order) || (fastmb_variants_4b.order > fastmb_max_order))
-        return "3- or 4-body polynomial order above " + to_string(fastmb_max_order);
+    if ((csf_variants_3b.order > csf_max_order) || (csf_variants_4b.order > csf_max_order))
+        return "3- or 4-body polynomial order above " + to_string(csf_max_order);
 
-    fastmb_trees_3b.clear();
-    fastmb_trees_4b.clear();
+    csf_trees_3b.clear();
+    csf_trees_4b.clear();
 
-    if (fastmb_variants_3b.order > 0)
+    if (csf_variants_3b.order > 0)
     {
-        fastmb_init_variants(3, fastmb_variants_3b);
+        csf_init_variants(3, csf_variants_3b);
 
         for (int t = 0; t < chimes_3b_params.size(); t++)
-            fastmb_trees_3b.push_back(fastmb_build_tree<3>(chimes_3b_powers[t], chimes_3b_params[t], ncoeffs_3b[t]));
+            csf_trees_3b.push_back(csf_build_tree<3>(chimes_3b_powers[t], chimes_3b_params[t], ncoeffs_3b[t]));
     }
 
-    if (fastmb_variants_4b.order > 0)
+    if (csf_variants_4b.order > 0)
     {
-        fastmb_init_variants(4, fastmb_variants_4b);
+        csf_init_variants(4, csf_variants_4b);
 
         for (int q = 0; q < chimes_4b_params.size(); q++)
-            fastmb_trees_4b.push_back(fastmb_build_tree<6>(chimes_4b_powers[q], chimes_4b_params[q], ncoeffs_4b[q]));
+            csf_trees_4b.push_back(csf_build_tree<6>(chimes_4b_powers[q], chimes_4b_params[q], ncoeffs_4b[q]));
     }
 
     // Scratch for set_cheby_polys when the pair cache is filled
 
-    int max_order = max(fastmb_variants_3b.order, fastmb_variants_4b.order);
+    int max_order = max(csf_variants_3b.order, csf_variants_4b.order);
 
-    fastmb_Tn .assign(max_order+1, 0.0);
-    fastmb_Tnd.assign(max_order+1, 0.0);
+    csf_Tn .assign(max_order+1, 0.0);
+    csf_Tnd.assign(max_order+1, 0.0);
 
-    // The reuse kernels are off until the caller asks for them with fastmb_init_3B_reuse and
-    // fastmb_init_4B_reuse; nbasis == 0 means "not initialized". The counters are diagnostics.
+    // The reuse kernels are off until the caller asks for them with csf_init_3B_reuse and
+    // csf_init_4B_reuse; nbasis == 0 means "not initialized". The counters are diagnostics.
 
-    fastmb_4b_nbasis = 0;
-    fastmb_4b_dense.clear();
-    fastmb_4b_counts[0] = fastmb_4b_counts[1] = fastmb_4b_counts[2] = 0;
+    csf_4b_nbasis = 0;
+    csf_4b_dense.clear();
+    csf_4b_counts[0] = csf_4b_counts[1] = csf_4b_counts[2] = 0;
 
-    fastmb_3b_nbasis = 0;
-    fastmb_3b_dense.clear();
-    fastmb_3b_counts[0] = fastmb_3b_counts[1] = 0;
+    csf_3b_nbasis = 0;
+    csf_3b_dense.clear();
+    csf_3b_counts[0] = csf_3b_counts[1] = 0;
 
     // The 2-body tables are small and always built; the caller decides whether to use them
 
-    fastmb_init_2B();
+    csf_init_2B();
 
     return "";
 }
 
-string chimesFF::fastmb_init_3B_reuse()
+string chimesFF::csf_init_3B_reuse()
 {
     // Hold the 3-body coefficient tensor of every cluster type densely, each jk row padded with zeros
     // to a multiple of 8 doubles, in the order the pair matrices are built in (see below), and
     // allocate the two pair matrices.
     // Returns an empty string on success, otherwise why the 3-body term keeps the tree sweep.
 
-    fastmb_3b_nbasis = 0;
-    fastmb_3b_dense.clear();
+    csf_3b_nbasis = 0;
+    csf_3b_dense.clear();
 
     //
     // Idea of the kernel: the 3-body energy of a triangle is
@@ -6943,7 +6943,7 @@ string chimesFF::fastmb_init_3B_reuse()
     //     M[b][c] = sum_a X_ij[a] C[a][b][c].
     // M is built once for a pair (i,j) and used by every triangle (i,j,k) on that pair.
 
-    if (fastmb_variants_3b.order <= 0)
+    if (csf_variants_3b.order <= 0)
         return "no 3-body term";
 
     // nbasis = number of index values per slot = largest power in the file + 1
@@ -6955,7 +6955,7 @@ string chimesFF::fastmb_init_3B_reuse()
             for (int m = 0; m < 3; m++)
                 nbasis = max(nbasis, chimes_3b_powers[t][c][m] + 1);
 
-    // The kernel is instantiated for row lengths 8 and 16 only (fastmb_compute_3B_reuse)
+    // The kernel is instantiated for row lengths 8 and 16 only (csf_compute_3B_reuse)
 
     if ((nbasis < 2) || (nbasis > 16))
         return "3-body powers outside 1..15";
@@ -6963,14 +6963,14 @@ string chimesFF::fastmb_init_3B_reuse()
     // stride = row length of M: nbasis rounded up to a multiple of 8, so that a row is one or two
     // full 512-bit vectors. The padding entries of the dense tensor stay zero.
 
-    const int nkeys  = fastmb_ncluster_keys(3);
+    const int nkeys  = csf_ncluster_keys(3);
     const int stride = (nbasis + 7) / 8 * 8;
 
     // One dense tensor per ordered triplet of atom types (key), not per parameter-file triplet
     // type: the slot-to-column permutation depends on the order of the atom types, and applying
     // it here removes it from the inner loops.
 
-    fastmb_3b_dense.resize(nkeys);
+    csf_3b_dense.resize(nkeys);
 
     for (int key = 0; key < nkeys; key++)
     {
@@ -6980,7 +6980,7 @@ string chimesFF::fastmb_init_3B_reuse()
             continue;
 
         const vector<int> & mapped_pair_idx = pair_int_trip_map[key];
-        chimesFastMBAlignedBuffer & dense = fastmb_3b_dense[key];
+        chimesCSFAlignedBuffer & dense = csf_3b_dense[key];
 
         dense.alloc((size_t)nbasis*nbasis*stride);
 
@@ -7005,44 +7005,44 @@ string chimesFF::fastmb_init_3B_reuse()
 
     // M (contracted with X_ij) and Md (contracted with D_ij), 64-byte aligned
 
-    fastmb_3b_M .alloc((size_t)nbasis*stride);
-    fastmb_3b_Md.alloc((size_t)nbasis*stride);
+    csf_3b_M .alloc((size_t)nbasis*stride);
+    csf_3b_Md.alloc((size_t)nbasis*stride);
 
-    fastmb_3b_nbasis = nbasis;
-    fastmb_3b_stride = stride;
+    csf_3b_nbasis = nbasis;
+    csf_3b_stride = stride;
 
     return "";
 }
 
-size_t chimesFF::fastmb_3B_reuse_bytes()
+size_t chimesFF::csf_3B_reuse_bytes()
 {
-    size_t bytes = fastmb_3b_M.bytes() + fastmb_3b_Md.bytes();
+    size_t bytes = csf_3b_M.bytes() + csf_3b_Md.bytes();
 
-    for (int key = 0; key < fastmb_3b_dense.size(); key++)
-        bytes += fastmb_3b_dense[key].bytes();
+    for (int key = 0; key < csf_3b_dense.size(); key++)
+        bytes += csf_3b_dense[key].bytes();
 
     return bytes;
 }
 
-void chimesFF::fastmb_3B_reuse_counts(long long counts[2])
+void chimesFF::csf_3B_reuse_counts(long long counts[2])
 {
-    counts[0] = fastmb_3b_counts[0];
-    counts[1] = fastmb_3b_counts[1];
+    counts[0] = csf_3b_counts[0];
+    counts[1] = csf_3b_counts[1];
 }
 
-void chimesFF::fastmb_compute_3B_reuse(int ntriangles, const int *keys, const int *pair_idxs, double *pair_deriv, double & energy)
+void chimesFF::csf_compute_3B_reuse(int ntriangles, const int *keys, const int *pair_idxs, double *pair_deriv, double & energy)
 {
     // The row length is a template argument so that the inner loops have a constant trip count
     // and compile to whole-vector operations without remainder loops.
 
-    if (fastmb_3b_stride == 8)
-        fastmb_3B_reuse_run<8>(ntriangles, keys, pair_idxs, pair_deriv, energy);
+    if (csf_3b_stride == 8)
+        csf_3B_reuse_run<8>(ntriangles, keys, pair_idxs, pair_deriv, energy);
     else
-        fastmb_3B_reuse_run<16>(ntriangles, keys, pair_idxs, pair_deriv, energy);
+        csf_3B_reuse_run<16>(ntriangles, keys, pair_idxs, pair_deriv, energy);
 }
 
 template <int NP>
-void chimesFF::fastmb_3B_reuse_run(int ntriangles, const int *keys, const int *pair_idxs, double *pair_deriv, double & energy)
+void chimesFF::csf_3B_reuse_run(int ntriangles, const int *keys, const int *pair_idxs, double *pair_deriv, double & energy)
 {
     // NP = row length (basis functions per slot rounded up to a multiple of 8). Slots of pair_idxs:
     // 0 ij, 1 ik, 2 jk.
@@ -7053,18 +7053,18 @@ void chimesFF::fastmb_3B_reuse_run(int ntriangles, const int *keys, const int *p
     // Output: the summed energy is added to "energy", and dE/dr of every pair is added to
     // pair_deriv[pair index]. Forces are formed from pair_deriv by the caller.
 
-    const int nbasis = fastmb_3b_nbasis;
-    const int norder = fastmb_variants_3b.order + 1;
-    const int nvar   = fastmb_cache_3b.nvariants;
+    const int nbasis = csf_3b_nbasis;
+    const int norder = csf_variants_3b.order + 1;
+    const int nvar   = csf_cache_3b.nvariants;
 
     // Pair cache: offset[pair*nvar + variant] is the position in data of X_0..X_order followed by
     // D_0..D_order, or -1 if the pair is at or beyond the outer cutoff of that variant.
 
-    const int    *offset = fastmb_cache_3b.offset.data();
-    const double *data   = fastmb_cache_3b.data.data();
+    const int    *offset = csf_cache_3b.offset.data();
+    const double *data   = csf_cache_3b.data.data();
 
-    double *M  = fastmb_3b_M.p;
-    double *Md = fastmb_3b_Md.p;
+    double *M  = csf_3b_M.p;
+    double *Md = csf_3b_Md.p;
 
     double    energy_sum = 0.0;
     long long nmatrices  = 0;
@@ -7083,13 +7083,13 @@ void chimesFF::fastmb_3B_reuse_run(int ntriangles, const int *keys, const int *p
         while ((run_end < ntriangles) && (pair_idxs[3*run_end] == p_ij) && (keys[run_end] == key))
             run_end++;
 
-        const double *dense = fastmb_3b_dense[key].p;
+        const double *dense = csf_3b_dense[key].p;
 
         if (dense != nullptr)    // Null for an excluded triplet type
         {
             // slot_variant[s] = which cached polynomial set slot s of this triangle type uses
 
-            const int *slot_variant = fastmb_variants_3b.slot_variant[key].data();
+            const int *slot_variant = csf_variants_3b.slot_variant[key].data();
             const int  off_ij       = offset[(size_t)p_ij*nvar + slot_variant[0]];
 
             // M is built only when the first triangle of the run that is inside all three cutoffs
@@ -7234,13 +7234,13 @@ void chimesFF::fastmb_3B_reuse_run(int ntriangles, const int *keys, const int *p
 
     // Diagnostics: matrices built and triangles evaluated (reported with CHIMES_TIMING=1)
 
-    fastmb_3b_counts[0] += nmatrices;
-    fastmb_3b_counts[1] += nevaluated;
+    csf_3b_counts[0] += nmatrices;
+    csf_3b_counts[1] += nevaluated;
 
     energy += energy_sum;
 }
 
-void chimesFF::fastmb_init_2B()
+void chimesFF::csf_init_2B()
 {
     // Dense 2-body coefficients by Chebyshev index (compute_2B multiplies coefficient c by
     // Tn[pows[c]+1]) and the constants of the Morse variable of every pair type
@@ -7254,12 +7254,12 @@ void chimesFF::fastmb_init_2B()
 
     const int npairs = chimes_2b_params.size();
 
-    fastmb_2b_norder = poly_orders[0] + 1;
+    csf_2b_norder = poly_orders[0] + 1;
 
-    fastmb_2b_coeff  .assign((size_t)npairs*fastmb_2b_norder, 0.0);
-    fastmb_2b_coeff_n.assign((size_t)npairs*fastmb_2b_norder, 0.0);
-    fastmb_2b_x_avg  .assign(npairs, 0.0);
-    fastmb_2b_x_diff .assign(npairs, 0.0);
+    csf_2b_coeff  .assign((size_t)npairs*csf_2b_norder, 0.0);
+    csf_2b_coeff_n.assign((size_t)npairs*csf_2b_norder, 0.0);
+    csf_2b_x_avg  .assign(npairs, 0.0);
+    csf_2b_x_diff .assign(npairs, 0.0);
 
     for (int p = 0; p < npairs; p++)
     {
@@ -7267,8 +7267,8 @@ void chimesFF::fastmb_init_2B()
         {
             int n = chimes_2b_pows[p][c] + 1;
 
-            fastmb_2b_coeff  [(size_t)p*fastmb_2b_norder + n] += chimes_2b_params[p][c];
-            fastmb_2b_coeff_n[(size_t)p*fastmb_2b_norder + n] += chimes_2b_params[p][c] * n;
+            csf_2b_coeff  [(size_t)p*csf_2b_norder + n] += chimes_2b_params[p][c];
+            csf_2b_coeff_n[(size_t)p*csf_2b_norder + n] += chimes_2b_params[p][c] * n;
         }
 
         // As in set_cheby_polys: the Morse variable exp(-r/lambda) is mapped linearly onto
@@ -7277,12 +7277,12 @@ void chimesFF::fastmb_init_2B()
         double x_min = exp(-1*chimes_2b_cutoff[p][0]/morse_var[p]);
         double x_max = exp(-1*chimes_2b_cutoff[p][1]/morse_var[p]);
 
-        fastmb_2b_x_avg [p] =  0.5 * (x_max + x_min);
-        fastmb_2b_x_diff[p] = -0.5 * (x_max - x_min);
+        csf_2b_x_avg [p] =  0.5 * (x_max + x_min);
+        csf_2b_x_diff[p] = -0.5 * (x_max - x_min);
     }
 }
 
-void chimesFF::fastmb_2B_range(int pair_typ, double & batch_min, double & outer_cutoff)
+void chimesFF::csf_2B_range(int pair_typ, double & batch_min, double & outer_cutoff)
 {
     // get_penalty acts for dx - penalty_params[0] < inner cutoff; set_cheby_polys changes form below
     // the inner cutoff. Both are left to compute_2B.
@@ -7294,34 +7294,34 @@ void chimesFF::fastmb_2B_range(int pair_typ, double & batch_min, double & outer_
     batch_min    = chimes_2b_cutoff[pair_typ][0] + max(penalty_params[0], 0.0);
     outer_cutoff = chimes_2b_cutoff[pair_typ][1];
 
-    if (fastmb_2b_norder < 2)    // No polynomial to batch
+    if (csf_2b_norder < 2)    // No polynomial to batch
         batch_min = outer_cutoff;
 }
 
-void chimesFF::fastmb_compute_2B_batch(int pair_typ, int npairs, const double *dx, double *energy, double *deriv)
+void chimesFF::csf_compute_2B_batch(int pair_typ, int npairs, const double *dx, double *energy, double *deriv)
 {
-    // Energy and dE/dr of up to fastmb_lanes pairs of one pair type, as compute_2B evaluates them:
+    // Energy and dE/dr of up to csf_lanes pairs of one pair type, as compute_2B evaluates them:
     // E = fcut(r) sum_n c_n T_n(x(r)), with dT_n/dr = n U_{n-1}(x) dx/dr. Lanes beyond npairs repeat
     // the last pair and their results are discarded.
 
-    const int     norder  = fastmb_2b_norder;
-    const double *coeff   = &fastmb_2b_coeff  [(size_t)pair_typ*norder];
-    const double *coeff_n = &fastmb_2b_coeff_n[(size_t)pair_typ*norder];
+    const int     norder  = csf_2b_norder;
+    const double *coeff   = &csf_2b_coeff  [(size_t)pair_typ*norder];
+    const double *coeff_n = &csf_2b_coeff_n[(size_t)pair_typ*norder];
     const double  morse   = morse_var[pair_typ];
-    const double  x_avg   = fastmb_2b_x_avg[pair_typ];
-    const double  x_diff  = fastmb_2b_x_diff[pair_typ];
+    const double  x_avg   = csf_2b_x_avg[pair_typ];
+    const double  x_diff  = csf_2b_x_diff[pair_typ];
     const double  outer   = chimes_2b_cutoff[pair_typ][1];
 
     // One array element per SIMD lane. Every loop over w below is a single vector operation
-    // sequence when fastmb_lanes equals the vector width (8 doubles for AVX-512).
+    // sequence when csf_lanes equals the vector width (8 doubles for AVX-512).
 
-    alignas(64) double r[fastmb_lanes], x2[fastmb_lanes], dx_dr[fastmb_lanes];
-    alignas(64) double t0[fastmb_lanes], t1[fastmb_lanes], u0[fastmb_lanes], u1[fastmb_lanes];
-    alignas(64) double sum_t[fastmb_lanes], sum_d[fastmb_lanes], fcut[fastmb_lanes], fcutderiv[fastmb_lanes];
+    alignas(64) double r[csf_lanes], x2[csf_lanes], dx_dr[csf_lanes];
+    alignas(64) double t0[csf_lanes], t1[csf_lanes], u0[csf_lanes], u1[csf_lanes];
+    alignas(64) double sum_t[csf_lanes], sum_d[csf_lanes], fcut[csf_lanes], fcutderiv[csf_lanes];
 
     // Unused lanes get a valid distance so that they cannot produce floating-point exceptions
 
-    for (int w = 0; w < fastmb_lanes; w++)
+    for (int w = 0; w < csf_lanes; w++)
         r[w] = dx[(w < npairs) ? w : npairs-1];
 
     // Morse variable and the first two polynomials of each kind: T_0 = 1, T_1 = x (first kind),
@@ -7331,7 +7331,7 @@ void chimesFF::fastmb_compute_2B_batch(int pair_typ, int npairs, const double *d
     const double c1 = coeff[1];
 
     #pragma omp simd
-    for (int w = 0; w < fastmb_lanes; w++)
+    for (int w = 0; w < csf_lanes; w++)
     {
         double exprlen = exp(-1*r[w]/morse);
         double x       = (exprlen - x_avg)/x_diff;
@@ -7355,7 +7355,7 @@ void chimesFF::fastmb_compute_2B_batch(int pair_typ, int npairs, const double *d
         const double cn = coeff[n], cn_n = coeff_n[n];
 
         #pragma omp simd
-        for (int w = 0; w < fastmb_lanes; w++)
+        for (int w = 0; w < csf_lanes; w++)
         {
             double t2 = x2[w] * t1[w] - t0[w];
             double u2 = x2[w] * u1[w] - u0[w];
@@ -7376,7 +7376,7 @@ void chimesFF::fastmb_compute_2B_batch(int pair_typ, int npairs, const double *d
     if (fcut_type == fcutType::CUBIC)
     {
         #pragma omp simd
-        for (int w = 0; w < fastmb_lanes; w++)
+        for (int w = 0; w < csf_lanes; w++)
         {
             double fcut0 = 1.0 - r[w]/outer;
 
@@ -7390,7 +7390,7 @@ void chimesFF::fastmb_compute_2B_batch(int pair_typ, int npairs, const double *d
 
         bool any_inside = false;
 
-        for (int w = 0; w < fastmb_lanes; w++)
+        for (int w = 0; w < csf_lanes; w++)
         {
             fcut[w]      = 1.0;
             fcutderiv[w] = 0.0;
@@ -7405,7 +7405,7 @@ void chimesFF::fastmb_compute_2B_batch(int pair_typ, int npairs, const double *d
             const double fcut0_deriv = pi / (outer - thresh);
 
             #pragma omp simd
-            for (int w = 0; w < fastmb_lanes; w++)
+            for (int w = 0; w < csf_lanes; w++)
             {
                 double fcut0  = (r[w] - thresh) / (outer - thresh) * pi + pi/2.0;
                 double smooth = 0.5 + 0.5 * sin(fcut0);
@@ -7427,7 +7427,7 @@ void chimesFF::fastmb_compute_2B_batch(int pair_typ, int npairs, const double *d
     }
 }
 
-void chimesFF::fastmb_init_variants(int nbody, chimesFastMBVariants & variants)
+void chimesFF::csf_init_variants(int nbody, chimesCSFVariants & variants)
 {
     // For each ordered cluster of atom types (key), record the (pair type, inner cutoff, outer cutoff)
     // variant of every slot, as compute_3B/compute_4B look them up for a cluster of those types.
@@ -7447,7 +7447,7 @@ void chimesFF::fastmb_init_variants(int nbody, chimesFastMBVariants & variants)
 
     const int   npairs           = (nbody == 3) ? 3 : 6;
     const int (*slot_atoms)[2]   = (nbody == 3) ? slot_atoms_3b : slot_atoms_4b;
-    const int   nkeys            = fastmb_ncluster_keys(nbody);
+    const int   nkeys            = csf_ncluster_keys(nbody);
 
     variants.slot_variant.assign(nkeys, vector<int>(npairs, -1));
     variants.by_pair_type.assign(chimes_2b_cutoff.size(), vector<int>());
@@ -7456,7 +7456,7 @@ void chimesFF::fastmb_init_variants(int nbody, chimesFastMBVariants & variants)
 
     for (int key = 0; key < nkeys; key++)
     {
-        // Decode the key into atom type indices (see fastmb_cluster_key)
+        // Decode the key into atom type indices (see csf_cluster_key)
 
         int remainder = key;
 
@@ -7493,14 +7493,14 @@ void chimesFF::fastmb_init_variants(int nbody, chimesFastMBVariants & variants)
         variants.by_pair_type[variants.pair_type[v]].push_back(v);
 }
 
-void chimesFF::fastmb_resize_cache(int npairs)
+void chimesFF::csf_resize_cache(int npairs)
 {
     // Called by the pair style when its pair registry is rebuilt (every reneighboring). The cache
     // is one flat array per body order: entry (pair, variant) holds stride = 2*(order+1) doubles,
     // X_0..X_order then D_0..D_order. offset = -1 marks an entry that is not filled.
 
-    chimesFastMBCache    *caches[2]   = {&fastmb_cache_3b,    &fastmb_cache_4b};
-    chimesFastMBVariants *variants[2] = {&fastmb_variants_3b, &fastmb_variants_4b};
+    chimesCSFCache    *caches[2]   = {&csf_cache_3b,    &csf_cache_4b};
+    chimesCSFVariants *variants[2] = {&csf_variants_3b, &csf_variants_4b};
 
     for (int b = 0; b < 2; b++)
     {
@@ -7512,18 +7512,18 @@ void chimesFF::fastmb_resize_cache(int npairs)
     }
 }
 
-void chimesFF::fastmb_fill_cache(int pair_idx, int pair_typ, double dx)
+void chimesFF::csf_fill_cache(int pair_idx, int pair_typ, double dx)
 {
     // Called once per registered pair and step with the current distance dx
 
-    if (fastmb_variants_3b.order > 0)
-        fastmb_fill_cache_one(fastmb_cache_3b, fastmb_variants_3b, pair_idx, pair_typ, dx);
+    if (csf_variants_3b.order > 0)
+        csf_fill_cache_one(csf_cache_3b, csf_variants_3b, pair_idx, pair_typ, dx);
 
-    if (fastmb_variants_4b.order > 0)
-        fastmb_fill_cache_one(fastmb_cache_4b, fastmb_variants_4b, pair_idx, pair_typ, dx);
+    if (csf_variants_4b.order > 0)
+        csf_fill_cache_one(csf_cache_4b, csf_variants_4b, pair_idx, pair_typ, dx);
 }
 
-void chimesFF::fastmb_fill_cache_one(chimesFastMBCache & cache, const chimesFastMBVariants & variants, int pair_idx, int pair_typ, double dx)
+void chimesFF::csf_fill_cache_one(chimesCSFCache & cache, const chimesCSFVariants & variants, int pair_idx, int pair_typ, double dx)
 {
     // Same polynomials and cutoff function as compute_3B/compute_4B, stored once per (pair, variant)
 
@@ -7546,7 +7546,7 @@ void chimesFF::fastmb_fill_cache_one(chimesFastMBCache & cache, const chimesFast
         // The stock helper functions are called, so the cached numbers are bit-identical to the
         // ones compute_3B/compute_4B would compute for this pair
 
-        set_cheby_polys(fastmb_Tn, fastmb_Tnd, dx, morse_var[pair_typ], inner, outer, variants.order);
+        set_cheby_polys(csf_Tn, csf_Tnd, dx, morse_var[pair_typ], inner, outer, variants.order);
 
         double fcut, fcutderiv;
 
@@ -7564,18 +7564,18 @@ void chimesFF::fastmb_fill_cache_one(chimesFastMBCache & cache, const chimesFast
 
         for (int n = 0; n < norder; n++)
         {
-            X[n] = fcut * fastmb_Tn[n];
-            D[n] = fcut * fastmb_Tnd[n] + fcutderiv * fastmb_Tn[n];
+            X[n] = fcut * csf_Tn[n];
+            D[n] = fcut * csf_Tnd[n] + fcutderiv * csf_Tn[n];
         }
     }
 }
 
-int chimesFF::fastmb_pair_type(int typ_idx_1, int typ_idx_2)
+int chimesFF::csf_pair_type(int typ_idx_1, int typ_idx_2)
 {
     return atom_int_pair_map[typ_idx_1*natmtyps + typ_idx_2];
 }
 
-int chimesFF::fastmb_cluster_key(int nbody, const int *typ_idxs)
+int chimesFF::csf_cluster_key(int nbody, const int *typ_idxs)
 {
     // Same integer as compute_3B/compute_4B build to index atom_int_trip_map/atom_int_quad_map
 
@@ -7587,7 +7587,7 @@ int chimesFF::fastmb_cluster_key(int nbody, const int *typ_idxs)
     return key;
 }
 
-int chimesFF::fastmb_ncluster_keys(int nbody)
+int chimesFF::csf_ncluster_keys(int nbody)
 {
     int nkeys = 1;
 
@@ -7597,7 +7597,7 @@ int chimesFF::fastmb_ncluster_keys(int nbody)
     return nkeys;
 }
 
-bool chimesFF::fastmb_cluster_active(int nbody, int key, const int *pair_idxs)
+bool chimesFF::csf_cluster_active(int nbody, int key, const int *pair_idxs)
 {
     // True if the cluster type is not excluded and every pair is inside the outer cutoff of the
     // variant its slot uses. The caller uses this to drop clusters before filling SIMD batches.
@@ -7608,8 +7608,8 @@ bool chimesFF::fastmb_cluster_active(int nbody, int key, const int *pair_idxs)
     if (clu_idx < 0)
         return false;
 
-    const chimesFastMBCache    & cache        = (nbody == 3) ? fastmb_cache_3b    : fastmb_cache_4b;
-    const chimesFastMBVariants & variants     = (nbody == 3) ? fastmb_variants_3b : fastmb_variants_4b;
+    const chimesCSFCache    & cache        = (nbody == 3) ? csf_cache_3b    : csf_cache_4b;
+    const chimesCSFVariants & variants     = (nbody == 3) ? csf_variants_3b : csf_variants_4b;
     const vector<int>          & slot_variant = variants.slot_variant[key];
 
     for (int s = 0; s < npairs; s++)
@@ -7619,7 +7619,7 @@ bool chimesFF::fastmb_cluster_active(int nbody, int key, const int *pair_idxs)
     return true;
 }
 
-bool chimesFF::fastmb_compute_cluster(int nbody, int key, const int *pair_idxs, double & energy, double *deriv)
+bool chimesFF::csf_compute_cluster(int nbody, int key, const int *pair_idxs, double & energy, double *deriv)
 {
     // Energy and distance derivatives of one cluster by one sweep of its coefficient tree, with the
     // polynomials read from the pair cache. The caller forms forces and stresses from deriv.
@@ -7630,8 +7630,8 @@ bool chimesFF::fastmb_compute_cluster(int nbody, int key, const int *pair_idxs, 
     if (clu_idx < 0)    // Skipping an excluded interaction
         return false;
 
-    const chimesFastMBCache    & cache           = (nbody == 3) ? fastmb_cache_3b    : fastmb_cache_4b;
-    const chimesFastMBVariants & variants        = (nbody == 3) ? fastmb_variants_3b : fastmb_variants_4b;
+    const chimesCSFCache    & cache           = (nbody == 3) ? csf_cache_3b    : csf_cache_4b;
+    const chimesCSFVariants & variants        = (nbody == 3) ? csf_variants_3b : csf_variants_4b;
     const vector<int>          & slot_variant    = variants.slot_variant[key];
     const vector<int>          & mapped_pair_idx = (nbody == 3) ? pair_int_trip_map[key] : pair_int_quad_map[key];
     const int                    norder          = variants.order + 1;
@@ -7659,9 +7659,9 @@ bool chimesFF::fastmb_compute_cluster(int nbody, int key, const int *pair_idxs, 
     double deriv_by_column[6];
 
     if (nbody == 3)
-        fastmb_sweep<3>(fastmb_trees_3b[clu_idx], X, D, energy, deriv_by_column);
+        csf_sweep<3>(csf_trees_3b[clu_idx], X, D, energy, deriv_by_column);
     else
-        fastmb_sweep<6>(fastmb_trees_4b[clu_idx], X, D, energy, deriv_by_column);
+        csf_sweep<6>(csf_trees_4b[clu_idx], X, D, energy, deriv_by_column);
 
     // Back from parameter-file column order to the caller's slot order
 
@@ -7671,7 +7671,7 @@ bool chimesFF::fastmb_compute_cluster(int nbody, int key, const int *pair_idxs, 
     return true;
 }
 
-string chimesFF::fastmb_init_4B_reuse(bool use_symmetry)
+string chimesFF::csf_init_4B_reuse(bool use_symmetry)
 {
     // Hold the 4-body coefficient tensor of every cluster type densely, in the face-first slot
     // order [ij ik jk | il jl kl], and allocate the scratch of the hierarchical kernel. Returns an
@@ -7686,11 +7686,11 @@ string chimesFF::fastmb_init_4B_reuse(bool use_symmetry)
     // tetrahedron that shares the pair or the triangle. This is why the slots are reordered
     // "face first": the three pairs of the face (i,j,k) come before the three pairs to atom l.
 
-    fastmb_4b_nbasis = 0;
-    fastmb_4b_dense.clear();
-    fastmb_4b_symmetric.clear();
+    csf_4b_nbasis = 0;
+    csf_4b_dense.clear();
+    csf_4b_symmetric.clear();
 
-    if (fastmb_variants_4b.order <= 0)
+    if (csf_variants_4b.order <= 0)
         return "no 4-body term";
 
     // nbasis = number of index values per slot = largest power in the file + 1
@@ -7698,23 +7698,23 @@ string chimesFF::fastmb_init_4B_reuse(bool use_symmetry)
     for (int q = 0; q < chimes_4b_params.size(); q++)
         for (int c = 0; c < ncoeffs_4b[q]; c++)
             for (int m = 0; m < 6; m++)
-                fastmb_4b_nbasis = max(fastmb_4b_nbasis, chimes_4b_powers[q][c][m] + 1);
+                csf_4b_nbasis = max(csf_4b_nbasis, chimes_4b_powers[q][c][m] + 1);
 
 
-    // The kernel is instantiated for 2..8 index values per slot (fastmb_compute_4B_reuse). The
+    // The kernel is instantiated for 2..8 index values per slot (csf_compute_4B_reuse). The
     // dense tensor has nbasis^6 entries (8^6 doubles = 2 MB at the upper limit).
 
-    if ((fastmb_4b_nbasis < 2) || (fastmb_4b_nbasis > 8))
+    if ((csf_4b_nbasis < 2) || (csf_4b_nbasis > 8))
         return "4-body powers outside 1..7";
 
     static const int face_first[6] = {0, 1, 3, 2, 4, 5};    // Slot order ij ik jk il jl kl in terms of ij ik il jk jl kl
 
-    const int    nkeys = fastmb_ncluster_keys(4);
-    const int    nbasis = fastmb_4b_nbasis;
+    const int    nkeys = csf_ncluster_keys(4);
+    const int    nbasis = csf_4b_nbasis;
     const size_t n6 = (size_t)nbasis*nbasis*nbasis*nbasis*nbasis*nbasis;
 
-    fastmb_4b_dense.resize(nkeys);
-    fastmb_4b_symmetric.assign(nkeys, 0);
+    csf_4b_dense.resize(nkeys);
+    csf_4b_symmetric.assign(nkeys, 0);
 
     for (int key = 0; key < nkeys; key++)
     {
@@ -7724,7 +7724,7 @@ string chimesFF::fastmb_init_4B_reuse(bool use_symmetry)
             continue;
 
         const vector<int> & mapped_pair_idx = pair_int_quad_map[key];
-        chimesFastMBAlignedBuffer & dense = fastmb_4b_dense[key];
+        chimesCSFAlignedBuffer & dense = csf_4b_dense[key];
 
         dense.alloc(n6);    // Zero-initialized
 
@@ -7764,7 +7764,7 @@ string chimesFF::fastmb_init_4B_reuse(bool use_symmetry)
                         if (dense.p[((a*n2 + bc)*n2 + de)*nbasis + f] != dense.p[((a*n2 + de)*n2 + bc)*nbasis + f])
                             symmetric = false;
 
-        fastmb_4b_symmetric[key] = symmetric;
+        csf_4b_symmetric[key] = symmetric;
     }
 
     // Scratch of the kernel (index letters: a ij, b ik, c jk, d il, e jl, f kl):
@@ -7776,54 +7776,54 @@ string chimesFF::fastmb_init_4B_reuse(bool use_symmetry)
     //   W2[b c d e f]  sum over the triangles of a run of X_ik[b] X_jk[c] W[d e f], for the ij
     //                  derivative
 
-    fastmb_4b_T1.alloc(n6/nbasis);
-    fastmb_4b_W2.alloc(n6/nbasis);
-    fastmb_4b_T2.alloc(n6/nbasis/nbasis);
-    fastmb_4b_R .alloc((size_t)nbasis*nbasis*nbasis);
-    fastmb_4b_W .alloc((size_t)nbasis*nbasis*nbasis);
-    fastmb_4b_V .alloc((size_t)nbasis*nbasis);
+    csf_4b_T1.alloc(n6/nbasis);
+    csf_4b_W2.alloc(n6/nbasis);
+    csf_4b_T2.alloc(n6/nbasis/nbasis);
+    csf_4b_R .alloc((size_t)nbasis*nbasis*nbasis);
+    csf_4b_W .alloc((size_t)nbasis*nbasis*nbasis);
+    csf_4b_V .alloc((size_t)nbasis*nbasis);
 
     return "";
 }
 
-size_t chimesFF::fastmb_4B_reuse_bytes()
+size_t chimesFF::csf_4B_reuse_bytes()
 {
     size_t bytes = 0;
 
-    for (int key = 0; key < fastmb_4b_dense.size(); key++)
-        bytes += fastmb_4b_dense[key].bytes();
+    for (int key = 0; key < csf_4b_dense.size(); key++)
+        bytes += csf_4b_dense[key].bytes();
 
-    bytes += fastmb_4b_T1.bytes() + fastmb_4b_W2.bytes() + fastmb_4b_T2.bytes()
-           + fastmb_4b_R.bytes()  + fastmb_4b_W.bytes()  + fastmb_4b_V.bytes();
+    bytes += csf_4b_T1.bytes() + csf_4b_W2.bytes() + csf_4b_T2.bytes()
+           + csf_4b_R.bytes()  + csf_4b_W.bytes()  + csf_4b_V.bytes();
 
     return bytes;
 }
 
-void chimesFF::fastmb_4B_reuse_counts(long long counts[3])
+void chimesFF::csf_4B_reuse_counts(long long counts[3])
 {
     for (int k = 0; k < 3; k++)
-        counts[k] = fastmb_4b_counts[k];
+        counts[k] = csf_4b_counts[k];
 }
 
-void chimesFF::fastmb_compute_4B_reuse(int key, int nclusters, const int *atoms, const int *pair_idxs, double *pair_deriv, double & energy)
+void chimesFF::csf_compute_4B_reuse(int key, int nclusters, const int *atoms, const int *pair_idxs, double *pair_deriv, double & energy)
 {
     // nbasis is a template argument so that every loop bound in the kernel is a compile-time
     // constant
 
-    switch (fastmb_4b_nbasis)
+    switch (csf_4b_nbasis)
     {
-        case 2:  fastmb_4B_reuse_run<2>(key, nclusters, atoms, pair_idxs, pair_deriv, energy); break;
-        case 3:  fastmb_4B_reuse_run<3>(key, nclusters, atoms, pair_idxs, pair_deriv, energy); break;
-        case 4:  fastmb_4B_reuse_run<4>(key, nclusters, atoms, pair_idxs, pair_deriv, energy); break;
-        case 5:  fastmb_4B_reuse_run<5>(key, nclusters, atoms, pair_idxs, pair_deriv, energy); break;
-        case 6:  fastmb_4B_reuse_run<6>(key, nclusters, atoms, pair_idxs, pair_deriv, energy); break;
-        case 7:  fastmb_4B_reuse_run<7>(key, nclusters, atoms, pair_idxs, pair_deriv, energy); break;
-        default: fastmb_4B_reuse_run<8>(key, nclusters, atoms, pair_idxs, pair_deriv, energy); break;
+        case 2:  csf_4B_reuse_run<2>(key, nclusters, atoms, pair_idxs, pair_deriv, energy); break;
+        case 3:  csf_4B_reuse_run<3>(key, nclusters, atoms, pair_idxs, pair_deriv, energy); break;
+        case 4:  csf_4B_reuse_run<4>(key, nclusters, atoms, pair_idxs, pair_deriv, energy); break;
+        case 5:  csf_4B_reuse_run<5>(key, nclusters, atoms, pair_idxs, pair_deriv, energy); break;
+        case 6:  csf_4B_reuse_run<6>(key, nclusters, atoms, pair_idxs, pair_deriv, energy); break;
+        case 7:  csf_4B_reuse_run<7>(key, nclusters, atoms, pair_idxs, pair_deriv, energy); break;
+        default: csf_4B_reuse_run<8>(key, nclusters, atoms, pair_idxs, pair_deriv, energy); break;
     }
 }
 
 template <int NA>
-void chimesFF::fastmb_4B_reuse_run(int key, int nclusters, const int *atoms, const int *pair_idxs, double *pair_deriv, double & energy)
+void chimesFF::csf_4B_reuse_run(int key, int nclusters, const int *atoms, const int *pair_idxs, double *pair_deriv, double & energy)
 {
     // NA = basis functions per slot. Slots of pair_idxs: 0 ij, 1 ik, 2 il, 3 jk, 4 jl, 5 kl; the
     // dense tensor is indexed [ij][ik][jk][il][jl][kl].
@@ -7842,19 +7842,19 @@ void chimesFF::fastmb_4B_reuse_run(int key, int nclusters, const int *atoms, con
 
     constexpr int N2 = NA*NA, N3 = N2*NA, N4 = N3*NA, N5 = N4*NA;
 
-    const chimesFastMBCache & cache  = fastmb_cache_4b;
-    const int                 norder = fastmb_variants_4b.order + 1;
-    const vector<int>       & slot_variant = fastmb_variants_4b.slot_variant[key];
+    const chimesCSFCache & cache  = csf_cache_4b;
+    const int                 norder = csf_variants_4b.order + 1;
+    const vector<int>       & slot_variant = csf_variants_4b.slot_variant[key];
 
-    const bool symmetric = fastmb_4b_symmetric[key];
+    const bool symmetric = csf_4b_symmetric[key];
 
-    const double *__restrict dense = fastmb_4b_dense[key].p;
-    double *__restrict T1 = fastmb_4b_T1.p;
-    double *__restrict W2 = fastmb_4b_W2.p;
-    double *__restrict T2 = fastmb_4b_T2.p;
-    double *__restrict R  = fastmb_4b_R.p;
-    double *__restrict W  = fastmb_4b_W.p;
-    double *__restrict V  = fastmb_4b_V.p;
+    const double *__restrict dense = csf_4b_dense[key].p;
+    double *__restrict T1 = csf_4b_T1.p;
+    double *__restrict W2 = csf_4b_W2.p;
+    double *__restrict T2 = csf_4b_T2.p;
+    double *__restrict R  = csf_4b_R.p;
+    double *__restrict W  = csf_4b_W.p;
+    double *__restrict V  = csf_4b_V.p;
 
     // Cached polynomials of the pair in slot s: X_0..X_order followed by D_0..D_order
 
@@ -7876,7 +7876,7 @@ void chimesFF::fastmb_4B_reuse_run(int key, int nclusters, const int *atoms, con
         while ((run_end < nclusters) && (atoms[4*run_end] == atoms[4*run_begin]) && (atoms[4*run_end+1] == atoms[4*run_begin+1]))
             run_end++;
 
-        fastmb_4b_counts[0]++;    // Diagnostics: number of (i,j) runs
+        csf_4b_counts[0]++;    // Diagnostics: number of (i,j) runs
 
         const int    *run_pairs = pair_idxs + 6*run_begin;
         const double *x_ij      = X(run_pairs[0], 0);
@@ -7951,8 +7951,8 @@ void chimesFF::fastmb_4B_reuse_run(int key, int nclusters, const int *atoms, con
             while ((face_end < run_end) && (atoms[4*face_end+2] == atoms[4*face_begin+2]))
                 face_end++;
 
-            fastmb_4b_counts[1]++;                           // Diagnostics: triangles
-            fastmb_4b_counts[2] += face_end - face_begin;    // Diagnostics: tetrahedra
+            csf_4b_counts[1]++;                           // Diagnostics: triangles
+            csf_4b_counts[2] += face_end - face_begin;    // Diagnostics: tetrahedra
 
             const int    *face_pairs = pair_idxs + 6*face_begin;
             const double *x_ik       = X(face_pairs[1], 1);
@@ -8203,56 +8203,56 @@ void chimesFF::fastmb_4B_reuse_run(int key, int nclusters, const int *atoms, con
     energy += energy_sum;
 }
 
-void chimesFF::fastmb_memory(size_t & cache_bytes, size_t & tree_bytes)
+void chimesFF::csf_memory(size_t & cache_bytes, size_t & tree_bytes)
 {
     // Bytes held by the pair caches and by the coefficient trees (reported with CHIMES_MEMORY=1)
 
-    cache_bytes = (fastmb_cache_3b.data.capacity()   + fastmb_cache_4b.data.capacity())   * sizeof(double)
-                + (fastmb_cache_3b.offset.capacity() + fastmb_cache_4b.offset.capacity()) * sizeof(int);
+    cache_bytes = (csf_cache_3b.data.capacity()   + csf_cache_4b.data.capacity())   * sizeof(double)
+                + (csf_cache_3b.offset.capacity() + csf_cache_4b.offset.capacity()) * sizeof(int);
 
     tree_bytes = 0;
 
-    for (int t = 0; t < fastmb_trees_3b.size(); t++)
+    for (int t = 0; t < csf_trees_3b.size(); t++)
     {
-        for (int k = 0; k < 3; k++) tree_bytes += fastmb_trees_3b[t].power[k].capacity();
-        for (int k = 0; k < 2; k++) tree_bytes += fastmb_trees_3b[t].child[k].capacity() * sizeof(int);
-        tree_bytes += fastmb_trees_3b[t].coeff.capacity() * sizeof(double);
+        for (int k = 0; k < 3; k++) tree_bytes += csf_trees_3b[t].power[k].capacity();
+        for (int k = 0; k < 2; k++) tree_bytes += csf_trees_3b[t].child[k].capacity() * sizeof(int);
+        tree_bytes += csf_trees_3b[t].coeff.capacity() * sizeof(double);
     }
 
-    for (int q = 0; q < fastmb_trees_4b.size(); q++)
+    for (int q = 0; q < csf_trees_4b.size(); q++)
     {
-        for (int k = 0; k < 6; k++) tree_bytes += fastmb_trees_4b[q].power[k].capacity();
-        for (int k = 0; k < 5; k++) tree_bytes += fastmb_trees_4b[q].child[k].capacity() * sizeof(int);
-        tree_bytes += fastmb_trees_4b[q].coeff.capacity() * sizeof(double);
+        for (int k = 0; k < 6; k++) tree_bytes += csf_trees_4b[q].power[k].capacity();
+        for (int k = 0; k < 5; k++) tree_bytes += csf_trees_4b[q].child[k].capacity() * sizeof(int);
+        tree_bytes += csf_trees_4b[q].coeff.capacity() * sizeof(double);
     }
 }
 
-void chimesFF::fastmb_compute_batch(int nbody, int key, const int *pair_idxs, int nclusters, double *energy, double *deriv)
+void chimesFF::csf_compute_batch(int nbody, int key, const int *pair_idxs, int nclusters, double *energy, double *deriv)
 {
-    // Energies and distance derivatives of up to fastmb_lanes clusters of one type, which share one
-    // sweep of the coefficient tree. All clusters must be active (see fastmb_cluster_active). Lanes
+    // Energies and distance derivatives of up to csf_lanes clusters of one type, which share one
+    // sweep of the coefficient tree. All clusters must be active (see csf_cluster_active). Lanes
     // beyond nclusters repeat the last cluster and their results are discarded.
 
     const int npairs  = (nbody == 3) ? 3 : 6;
     int       clu_idx = (nbody == 3) ? atom_int_trip_map[key] : atom_int_quad_map[key];
 
-    const chimesFastMBCache    & cache           = (nbody == 3) ? fastmb_cache_3b    : fastmb_cache_4b;
-    const chimesFastMBVariants & variants        = (nbody == 3) ? fastmb_variants_3b : fastmb_variants_4b;
+    const chimesCSFCache    & cache           = (nbody == 3) ? csf_cache_3b    : csf_cache_4b;
+    const chimesCSFVariants & variants        = (nbody == 3) ? csf_variants_3b : csf_variants_4b;
     const vector<int>          & slot_variant    = variants.slot_variant[key];
     const vector<int>          & mapped_pair_idx = (nbody == 3) ? pair_int_trip_map[key] : pair_int_quad_map[key];
     const int                    norder          = variants.order + 1;
 
     // Gather the cached polynomials into the lanes: Xs[(column*norder + power)*lanes + lane]
 
-    alignas(64) double Xs[6*(fastmb_max_order+1)*fastmb_lanes];
-    alignas(64) double Ds[6*(fastmb_max_order+1)*fastmb_lanes];
+    alignas(64) double Xs[6*(csf_max_order+1)*csf_lanes];
+    alignas(64) double Ds[6*(csf_max_order+1)*csf_lanes];
 
     //
     // The cache stores one pair's polynomials contiguously (power-major). The lane sweep needs
     // the same polynomial of all lanes contiguously, so the values are copied (transposed) here.
     // Slot s is written to its parameter-file column, which is the tree level it belongs to.
 
-    for (int w = 0; w < fastmb_lanes; w++)
+    for (int w = 0; w < csf_lanes; w++)
     {
         const int *cluster_pair_idxs = &pair_idxs[npairs * ((w < nclusters) ? w : nclusters-1)];
 
@@ -8263,19 +8263,19 @@ void chimesFF::fastmb_compute_batch(int nbody, int key, const int *pair_idxs, in
 
             for (int p = 0; p < norder; p++)
             {
-                Xs[(column*norder + p)*fastmb_lanes + w] = entry[p];
-                Ds[(column*norder + p)*fastmb_lanes + w] = entry[norder + p];
+                Xs[(column*norder + p)*csf_lanes + w] = entry[p];
+                Ds[(column*norder + p)*csf_lanes + w] = entry[norder + p];
             }
         }
     }
 
-    double lane_energy[fastmb_lanes];
-    double deriv_by_column[6*fastmb_lanes];
+    double lane_energy[csf_lanes];
+    double deriv_by_column[6*csf_lanes];
 
     if (nbody == 3)
-        fastmb_sweep_batch<3>(fastmb_trees_3b[clu_idx], Xs, Ds, norder, lane_energy, deriv_by_column);
+        csf_sweep_batch<3>(csf_trees_3b[clu_idx], Xs, Ds, norder, lane_energy, deriv_by_column);
     else
-        fastmb_sweep_batch<6>(fastmb_trees_4b[clu_idx], Xs, Ds, norder, lane_energy, deriv_by_column);
+        csf_sweep_batch<6>(csf_trees_4b[clu_idx], Xs, Ds, norder, lane_energy, deriv_by_column);
 
     // Keep the first nclusters lanes; derivatives go back from column order to slot order
 

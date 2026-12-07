@@ -19,7 +19,7 @@
 #include<cmath>
 #include<map>
 #include<array>
-#ifdef FASTMB
+#ifdef CHIMES_CSF
 #include<cstdint>
 #include<cstring>
 #endif
@@ -209,18 +209,18 @@ inline void chimes3BTmp::resize(int poly_order)
         Tnd_jk.resize(poly_order+1) ;   
 }
 
-#ifdef FASTMB
+#ifdef CHIMES_CSF
 
-// Storage for the fast many-body evaluation (pair_style chimesFF fastmb), see chimesFF::fastmb_init.
+// Storage for the compressed sparse fiber (CSF) evaluation (pair_style chimesFF csf), see chimesFF::csf_init.
 
 // A cutoff variant is a (pair type, inner cutoff, outer cutoff) combination used by some slot of some
 // 3- or 4-body cluster type. The Chebyshev polynomials depend on the cutoffs through the Morse
 // transformation, so a pair needs one cached polynomial vector per variant of its pair type.
 
-class chimesFastMBVariants
+class chimesCSFVariants
 {
 public:
-    inline chimesFastMBVariants() ;
+    inline chimesCSFVariants() ;
     inline int get(int pair_typ, double inner_cutoff, double outer_cutoff) ;  // Returns the variant index, adding the variant if it is new
 
     int                     order;         // 3- or 4-body polynomial order
@@ -230,12 +230,12 @@ public:
     vector<vector<int> >    slot_variant;  // [cluster type key][slot] variant index; -1 for excluded cluster types
 } ;
 
-inline chimesFastMBVariants::chimesFastMBVariants() : order(0)
+inline chimesCSFVariants::chimesCSFVariants() : order(0)
 {
     ;
 }
 
-inline int chimesFastMBVariants::get(int pair_typ, double inner_cutoff, double outer_cutoff)
+inline int chimesCSFVariants::get(int pair_typ, double inner_cutoff, double outer_cutoff)
 {
     for (int v = 0; v < cutoff.size(); v++)
         if ((pair_type[v] == pair_typ) && (cutoff[v][0] == inner_cutoff) && (cutoff[v][1] == outer_cutoff))
@@ -254,10 +254,10 @@ inline int chimesFastMBVariants::get(int pair_typ, double inner_cutoff, double o
 // Per-pair cache of the cutoff-weighted Chebyshev polynomials X_n(r) = fcut(r) T_n(s(r)) and their
 // distance derivatives D_n(r) = dX_n/dr, for every cutoff variant of the pair's type.
 
-class chimesFastMBCache
+class chimesCSFCache
 {
 public:
-    inline chimesFastMBCache() ;
+    inline chimesCSFCache() ;
 
     int            nvariants;   // Variants per pair
     int            stride;      // Doubles per (pair, variant) entry: 2*(order+1)
@@ -265,7 +265,7 @@ public:
     vector<double> data;        // Each entry holds X_0..X_order followed by D_0..D_order
 } ;
 
-inline chimesFastMBCache::chimesFastMBCache() : nvariants(0), stride(0)
+inline chimesCSFCache::chimesCSFCache() : nvariants(0), stride(0)
 {
     ;
 }
@@ -275,10 +275,10 @@ inline chimesFastMBCache::chimesFastMBCache() : nvariants(0), stride(0)
 // share one node at level k. One sweep of the tree gives the cluster energy and all M derivatives.
 
 template <int M>
-class chimesFastMBTree
+class chimesCSFTree
 {
 public:
-    inline chimesFastMBTree() ;
+    inline chimesCSFTree() ;
 
     vector<unsigned char> power[M];    // [level][node] power of the slot at that level
     vector<int>           child[M-1];  // [level][node] first child at the next level; children of node n are child[n]..child[n+1]-1
@@ -287,7 +287,7 @@ public:
 } ;
 
 template <int M>
-inline chimesFastMBTree<M>::chimesFastMBTree() : nroots(0)
+inline chimesCSFTree<M>::chimesCSFTree() : nroots(0)
 {
     ;
 }
@@ -295,10 +295,10 @@ inline chimesFastMBTree<M>::chimesFastMBTree() : nroots(0)
 // A 64-byte aligned array of doubles for the vector loops of the hierarchical 4-body kernel
 // (heap allocations are only guaranteed 16-byte alignment).
 
-class chimesFastMBAlignedBuffer
+class chimesCSFAlignedBuffer
 {
 public:
-    inline chimesFastMBAlignedBuffer() ;
+    inline chimesCSFAlignedBuffer() ;
     inline void   alloc(size_t n) ;     // Allocates and zeroes n doubles
     inline size_t bytes() const ;
 
@@ -308,18 +308,18 @@ private:
     vector<double> storage;
 } ;
 
-inline chimesFastMBAlignedBuffer::chimesFastMBAlignedBuffer() : p(nullptr)
+inline chimesCSFAlignedBuffer::chimesCSFAlignedBuffer() : p(nullptr)
 {
     ;
 }
 
-inline void chimesFastMBAlignedBuffer::alloc(size_t n)
+inline void chimesCSFAlignedBuffer::alloc(size_t n)
 {
     storage.assign(n + 8, 0.0);
     p = (double *)(((uintptr_t)storage.data() + 63) & ~(uintptr_t)63);
 }
 
-inline size_t chimesFastMBAlignedBuffer::bytes() const
+inline size_t chimesCSFAlignedBuffer::bytes() const
 {
     return storage.capacity() * sizeof(double);
 }
@@ -711,8 +711,8 @@ public:
     void cp1d_eval_range(const CP1DTable &tab, double rquery, double rc, int q0, int q1, double *val, double *der);
 #endif
 
-    // New for fast many-body evaluation (pair_style chimesFF fastmb)
-#ifdef FASTMB
+    // New for the compressed sparse fiber (CSF) evaluation (pair_style chimesFF csf)
+#ifdef CHIMES_CSF
     // The 3- and 4-body terms are evaluated from a per-pair cache of the cutoff-weighted Chebyshev
     // polynomials, X_n(r) = fcut(r) T_n(s(r)), and their derivatives D_n(r) = dX_n/dr, filled once per
     // pair per step and shared by every cluster that contains the pair, and from the coefficient tree
@@ -722,21 +722,21 @@ public:
     //
     // A pair index is the caller's running index of a registered atom pair. Slots are the pairs of a
     // cluster in the order ij ik jk (3-body) or ij ik il jk jl kl (4-body). A cluster key is the
-    // integer fastmb_cluster_key builds from the atom type indices of a cluster in slot order.
+    // integer csf_cluster_key builds from the atom type indices of a cluster in slot order.
 
-    static const int fastmb_max_order = 25;   // Largest 3-/4-body polynomial order the batch buffers hold
-    static const int fastmb_lanes     = 8;    // Clusters evaluated together by one sweep: 8 doubles fill one AVX-512 register
+    static const int csf_max_order = 25;   // Largest 3-/4-body polynomial order the batch buffers hold
+    static const int csf_lanes     = 8;    // Clusters evaluated together by one sweep: 8 doubles fill one AVX-512 register
 
-    string fastmb_init();                                                   // Builds the cutoff-variant tables and coefficient trees; returns "" or the reason the parameter file cannot use fastmb
-    void   fastmb_resize_cache(int npairs);                                 // Allocates the cache for npairs registered pairs
-    void   fastmb_fill_cache(int pair_idx, int pair_typ, double dx);        // Stores X and D of one pair at distance dx, for every cutoff variant of its pair type
-    int    fastmb_pair_type(int typ_idx_1, int typ_idx_2);                  // ChIMES pair type index of two atom type indices
-    int    fastmb_cluster_key(int nbody, const int *typ_idxs);              // Cluster key of nbody atom type indices
-    int    fastmb_ncluster_keys(int nbody);                                 // Number of possible cluster keys
-    bool   fastmb_cluster_active(int nbody, int key, const int *pair_idxs); // True if the cluster type is included and every slot pair is inside its outer cutoff
-    bool   fastmb_compute_cluster(int nbody, int key, const int *pair_idxs, double & energy, double *deriv); // Energy and dE/dr per slot of one cluster; returns false if the cluster is inactive
-    void   fastmb_compute_batch(int nbody, int key, const int *pair_idxs, int nclusters, double *energy, double *deriv); // Same for up to fastmb_lanes active clusters of one key, swept together; pair_idxs[c*npairs + slot], energy[c], deriv[c*npairs + slot]
-    void   fastmb_memory(size_t & cache_bytes, size_t & tree_bytes);        // Bytes held by the pair caches and by the coefficient trees (for reporting)
+    string csf_init();                                                   // Builds the cutoff-variant tables and coefficient trees; returns "" or the reason the parameter file cannot use csf
+    void   csf_resize_cache(int npairs);                                 // Allocates the cache for npairs registered pairs
+    void   csf_fill_cache(int pair_idx, int pair_typ, double dx);        // Stores X and D of one pair at distance dx, for every cutoff variant of its pair type
+    int    csf_pair_type(int typ_idx_1, int typ_idx_2);                  // ChIMES pair type index of two atom type indices
+    int    csf_cluster_key(int nbody, const int *typ_idxs);              // Cluster key of nbody atom type indices
+    int    csf_ncluster_keys(int nbody);                                 // Number of possible cluster keys
+    bool   csf_cluster_active(int nbody, int key, const int *pair_idxs); // True if the cluster type is included and every slot pair is inside its outer cutoff
+    bool   csf_compute_cluster(int nbody, int key, const int *pair_idxs, double & energy, double *deriv); // Energy and dE/dr per slot of one cluster; returns false if the cluster is inactive
+    void   csf_compute_batch(int nbody, int key, const int *pair_idxs, int nclusters, double *energy, double *deriv); // Same for up to csf_lanes active clusters of one key, swept together; pair_idxs[c*npairs + slot], energy[c], deriv[c*npairs + slot]
+    void   csf_memory(size_t & cache_bytes, size_t & tree_bytes);        // Bytes held by the pair caches and by the coefficient trees (for reporting)
 
     // Hierarchical reuse for the 4-body term. The cluster list of one type is a prefix tree:
     // owner atom i, its pairs (i,j), the triangles (i,j,k) on each pair, the tetrahedra (i,j,k,l)
@@ -751,10 +751,10 @@ public:
     // symmetric in the index pairs (ik,jk) and (il,jl). Only the upper triangle is contracted and
     // the lower one is copied; the ij derivative uses the same triangle of the symmetrized adjoint.
 
-    string fastmb_init_4B_reuse(bool use_symmetry = true);                  // Builds the dense tensors; returns "" or why the 4-body term cannot use hierarchical reuse. use_symmetry: see fastmb_4b_symmetric
-    void   fastmb_compute_4B_reuse(int key, int nclusters, const int *atoms, const int *pair_idxs, double *pair_deriv, double & energy); // nclusters active clusters of one key in list order (atoms[4c+a], pair_idxs[6c+s]); adds the energy and dE/dr of every pair to pair_deriv[pair idx]
-    size_t fastmb_4B_reuse_bytes();                                         // Bytes held by the dense tensors and scratch (for reporting)
-    void   fastmb_4B_reuse_counts(long long counts[3]);                     // (i,j) runs, triangles and tetrahedra processed so far (for reporting)
+    string csf_init_4B_reuse(bool use_symmetry = true);                  // Builds the dense tensors; returns "" or why the 4-body term cannot use hierarchical reuse. use_symmetry: see csf_4b_symmetric
+    void   csf_compute_4B_reuse(int key, int nclusters, const int *atoms, const int *pair_idxs, double *pair_deriv, double & energy); // nclusters active clusters of one key in list order (atoms[4c+a], pair_idxs[6c+s]); adds the energy and dE/dr of every pair to pair_deriv[pair idx]
+    size_t csf_4B_reuse_bytes();                                         // Bytes held by the dense tensors and scratch (for reporting)
+    void   csf_4B_reuse_counts(long long counts[3]);                     // (i,j) runs, triangles and tetrahedra processed so far (for reporting)
 
     // Pair-level reuse for the 3-body term. With the coefficient tensor of a cluster type held densely
     // as C[ij][ik][jk], the ij mode is contracted once for all triangles (i,j,k) on the pair (i,j):
@@ -764,19 +764,19 @@ public:
     // triangles, so any list order is correct; the bitset enumeration lists the triangles of one
     // (i,j) consecutively. Inactive triangles are skipped here.
 
-    string fastmb_init_3B_reuse();                                          // Builds the dense tensors; returns "" or why the 3-body term cannot use pair-level reuse
-    void   fastmb_compute_3B_reuse(int ntriangles, const int *keys, const int *pair_idxs, double *pair_deriv, double & energy); // keys[t]: cluster key of triangle t in its atom order; pair_idxs[3t+s]: pair index of slots ij, ik, jk; adds the energy and dE/dr of every pair to pair_deriv[pair idx]
-    size_t fastmb_3B_reuse_bytes();                                         // Bytes held by the dense tensors and scratch (for reporting)
-    void   fastmb_3B_reuse_counts(long long counts[2]);                     // Pair matrices built and triangles evaluated so far (for reporting)
+    string csf_init_3B_reuse();                                          // Builds the dense tensors; returns "" or why the 3-body term cannot use pair-level reuse
+    void   csf_compute_3B_reuse(int ntriangles, const int *keys, const int *pair_idxs, double *pair_deriv, double & energy); // keys[t]: cluster key of triangle t in its atom order; pair_idxs[3t+s]: pair index of slots ij, ik, jk; adds the energy and dE/dr of every pair to pair_deriv[pair idx]
+    size_t csf_3B_reuse_bytes();                                         // Bytes held by the dense tensors and scratch (for reporting)
+    void   csf_3B_reuse_counts(long long counts[2]);                     // Pair matrices built and triangles evaluated so far (for reporting)
 
-    // Two-body term in SIMD batches. Pairs of one pair type are evaluated fastmb_lanes at a time:
+    // Two-body term in SIMD batches. Pairs of one pair type are evaluated csf_lanes at a time:
     // the Morse variable, the Chebyshev recurrences and the cutoff function run across the lanes.
     // The arithmetic is that of compute_2B. Pairs in the penalty region or below the inner cutoff
-    // are not batched (fastmb_2B_range returns false); the caller passes them to compute_2B, which
+    // are not batched (csf_2B_range returns false); the caller passes them to compute_2B, which
     // also keeps the warnings and the badness flag.
 
-    void   fastmb_2B_range(int pair_typ, double & batch_min, double & outer_cutoff); // Distances batch_min <= dx < outer_cutoff can be batched
-    void   fastmb_compute_2B_batch(int pair_typ, int npairs, const double *dx, double *energy, double *deriv); // Energy and dE/dr of up to fastmb_lanes pairs of one pair type, all inside the batch range
+    void   csf_2B_range(int pair_typ, double & batch_min, double & outer_cutoff); // Distances batch_min <= dx < outer_cutoff can be batched
+    void   csf_compute_2B_batch(int pair_typ, int npairs, const double *dx, double *energy, double *deriv); // Energy and dE/dr of up to csf_lanes pairs of one pair type, all inside the batch range
 #endif
 
 private:
@@ -858,54 +858,54 @@ private:
     vector<vector<double> >          chimes_4b_params;    // [nquads][nparams]    
     vector<vector<vector<double> > > chimes_4b_cutoff;    // [nquads][2][constit. pair] inner and outer cutoff for pair 1
 
-#ifdef FASTMB
-    // Fast many-body evaluation
+#ifdef CHIMES_CSF
+    // Compressed sparse fiber (CSF) evaluation
 
-    chimesFastMBVariants fastmb_variants_3b;   // Cutoff variants of the 3-body cluster slots
-    chimesFastMBVariants fastmb_variants_4b;   // Cutoff variants of the 4-body cluster slots
-    chimesFastMBCache    fastmb_cache_3b;      // Per-pair polynomial cache for the 3-body term
-    chimesFastMBCache    fastmb_cache_4b;      // Per-pair polynomial cache for the 4-body term
-    vector<chimesFastMBTree<3> > fastmb_trees_3b;  // [ntrips] coefficient tree of each 3-body cluster type
-    vector<chimesFastMBTree<6> > fastmb_trees_4b;  // [nquads] coefficient tree of each 4-body cluster type
-    vector<double>       fastmb_Tn;            // Scratch for set_cheby_polys
-    vector<double>       fastmb_Tnd;
+    chimesCSFVariants csf_variants_3b;   // Cutoff variants of the 3-body cluster slots
+    chimesCSFVariants csf_variants_4b;   // Cutoff variants of the 4-body cluster slots
+    chimesCSFCache    csf_cache_3b;      // Per-pair polynomial cache for the 3-body term
+    chimesCSFCache    csf_cache_4b;      // Per-pair polynomial cache for the 4-body term
+    vector<chimesCSFTree<3> > csf_trees_3b;  // [ntrips] coefficient tree of each 3-body cluster type
+    vector<chimesCSFTree<6> > csf_trees_4b;  // [nquads] coefficient tree of each 4-body cluster type
+    vector<double>       csf_Tn;            // Scratch for set_cheby_polys
+    vector<double>       csf_Tnd;
 
     // Hierarchical reuse for the 4-body term
 
-    int                            fastmb_4b_nbasis;        // Basis functions per slot held densely (largest 4-body power + 1), 0 if not in use
-    vector<chimesFastMBAlignedBuffer> fastmb_4b_dense;      // [cluster key] dense coefficient tensor in face-first slot order
-    vector<char>                   fastmb_4b_symmetric;     // [cluster key] the tensor is unchanged when atoms k and l are exchanged (ik <-> il, jk <-> jl); then half of the (i,j)-level table is computed and mirrored
-    chimesFastMBAlignedBuffer      fastmb_4b_T1;            // Scratch: tensor contracted over the ij mode
-    chimesFastMBAlignedBuffer      fastmb_4b_W2;            // Scratch: adjoint accumulated over a (i,j) run
-    chimesFastMBAlignedBuffer      fastmb_4b_T2;            // Scratch: contracted over ij and ik
-    chimesFastMBAlignedBuffer      fastmb_4b_R;             // Scratch: contracted over the face
-    chimesFastMBAlignedBuffer      fastmb_4b_W;             // Scratch: adjoint accumulated over a triangle
-    chimesFastMBAlignedBuffer      fastmb_4b_V;             // Scratch: triangle gradient
-    long long                      fastmb_4b_counts[3];     // (i,j) runs, triangles, tetrahedra processed
+    int                            csf_4b_nbasis;        // Basis functions per slot held densely (largest 4-body power + 1), 0 if not in use
+    vector<chimesCSFAlignedBuffer> csf_4b_dense;      // [cluster key] dense coefficient tensor in face-first slot order
+    vector<char>                   csf_4b_symmetric;     // [cluster key] the tensor is unchanged when atoms k and l are exchanged (ik <-> il, jk <-> jl); then half of the (i,j)-level table is computed and mirrored
+    chimesCSFAlignedBuffer      csf_4b_T1;            // Scratch: tensor contracted over the ij mode
+    chimesCSFAlignedBuffer      csf_4b_W2;            // Scratch: adjoint accumulated over a (i,j) run
+    chimesCSFAlignedBuffer      csf_4b_T2;            // Scratch: contracted over ij and ik
+    chimesCSFAlignedBuffer      csf_4b_R;             // Scratch: contracted over the face
+    chimesCSFAlignedBuffer      csf_4b_W;             // Scratch: adjoint accumulated over a triangle
+    chimesCSFAlignedBuffer      csf_4b_V;             // Scratch: triangle gradient
+    long long                      csf_4b_counts[3];     // (i,j) runs, triangles, tetrahedra processed
 
     // Pair-level reuse for the 3-body term
 
-    int                            fastmb_3b_nbasis;        // Basis functions per slot held densely (largest 3-body power + 1), 0 if not in use
-    int                            fastmb_3b_stride;        // Row length of the dense tensors and matrices: nbasis rounded up to a multiple of 8, zero padded
-    vector<chimesFastMBAlignedBuffer> fastmb_3b_dense;      // [cluster key] dense coefficient tensor; entry [ij = a][ik = b][jk = c] at [chunk][a][lane] with b*fastmb_3b_stride + c = 8*chunk + lane
-    chimesFastMBAlignedBuffer      fastmb_3b_M;             // Scratch: tensor contracted with the ij polynomials
-    chimesFastMBAlignedBuffer      fastmb_3b_Md;            // Scratch: tensor contracted with the ij polynomial derivatives
-    long long                      fastmb_3b_counts[2];     // Pair matrices built, triangles evaluated
+    int                            csf_3b_nbasis;        // Basis functions per slot held densely (largest 3-body power + 1), 0 if not in use
+    int                            csf_3b_stride;        // Row length of the dense tensors and matrices: nbasis rounded up to a multiple of 8, zero padded
+    vector<chimesCSFAlignedBuffer> csf_3b_dense;      // [cluster key] dense coefficient tensor; entry [ij = a][ik = b][jk = c] at [chunk][a][lane] with b*csf_3b_stride + c = 8*chunk + lane
+    chimesCSFAlignedBuffer      csf_3b_M;             // Scratch: tensor contracted with the ij polynomials
+    chimesCSFAlignedBuffer      csf_3b_Md;            // Scratch: tensor contracted with the ij polynomial derivatives
+    long long                      csf_3b_counts[2];     // Pair matrices built, triangles evaluated
 
-    template <int NP> void fastmb_3B_reuse_run(int ntriangles, const int *keys, const int *pair_idxs, double *pair_deriv, double & energy);
+    template <int NP> void csf_3B_reuse_run(int ntriangles, const int *keys, const int *pair_idxs, double *pair_deriv, double & energy);
 
     // Two-body term in SIMD batches
 
-    int                            fastmb_2b_norder;        // Chebyshev polynomials per pair type held densely (2-body order + 1)
-    vector<double>                 fastmb_2b_coeff;         // [pair type*norder + n] coefficient of T_n
-    vector<double>                 fastmb_2b_coeff_n;       // [pair type*norder + n] n times the coefficient of T_n
-    vector<double>                 fastmb_2b_x_avg;         // [pair type] centre of the Morse variable range
-    vector<double>                 fastmb_2b_x_diff;        // [pair type] half-width of the Morse variable range
+    int                            csf_2b_norder;        // Chebyshev polynomials per pair type held densely (2-body order + 1)
+    vector<double>                 csf_2b_coeff;         // [pair type*norder + n] coefficient of T_n
+    vector<double>                 csf_2b_coeff_n;       // [pair type*norder + n] n times the coefficient of T_n
+    vector<double>                 csf_2b_x_avg;         // [pair type] centre of the Morse variable range
+    vector<double>                 csf_2b_x_diff;        // [pair type] half-width of the Morse variable range
 
-    void fastmb_init_2B();
-    void fastmb_init_variants(int nbody, chimesFastMBVariants & variants);
-    template <int NA> void fastmb_4B_reuse_run(int key, int nclusters, const int *atoms, const int *pair_idxs, double *pair_deriv, double & energy);
-    void fastmb_fill_cache_one(chimesFastMBCache & cache, const chimesFastMBVariants & variants, int pair_idx, int pair_typ, double dx);
+    void csf_init_2B();
+    void csf_init_variants(int nbody, chimesCSFVariants & variants);
+    template <int NA> void csf_4B_reuse_run(int key, int nclusters, const int *atoms, const int *pair_idxs, double *pair_deriv, double & energy);
+    void csf_fill_cache_one(chimesCSFCache & cache, const chimesCSFVariants & variants, int pair_idx, int pair_typ, double dx);
 #endif
 
     // Tools for compute functions

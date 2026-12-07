@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Compare a default and a fastmb single point (LAMMPS log and force dump); exit status 1 if they differ
-by more than floating-point roundoff. fastmb reorders the sums of the default evaluation, so the
+"""Compare a default and a csf single point (LAMMPS log and force dump); exit status 1 if they differ
+by more than floating-point roundoff. csf reorders the sums of the default evaluation, so the
 differences are at the 1e-15 to 1e-13 level, as between runs of the default code on different numbers
 of MPI ranks."""
 import sys

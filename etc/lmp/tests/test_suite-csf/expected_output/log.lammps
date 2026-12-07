@@ -3,11 +3,11 @@ LAMMPS (29 Aug 2024 - Update 1)
 # GENERAL CONTROLS
 ########################################
 #
-# Test of the fast many-body evaluation (pair_style chimesFF fastmb; requires ./install.sh FASTMB).
+# Test of the compressed sparse fiber (CSF) evaluation (pair_style chimesFF csf; requires ./install.sh CSF).
 # 20 NVE steps of liquid carbon with the Carbon-2.0 Small 2+3+4-body model. The expected output was
 # generated with the default evaluation (pair_style chimesFF) by create.sh, so this test checks that
-# fastmb reproduces the default energies, pressures and dynamics. For a check at the level of
-# floating-point roundoff (energy, virial and every force component, each fastmb option, a
+# csf reproduces the default energies, pressures and dynamics. For a check at the level of
+# floating-point roundoff (energy, virial and every force component, each csf option, a
 # two-element model and a small periodic box) run ./roundoff_check.sh in this directory.
 
 units           real                          # Required for CHIMES pair style
@@ -16,7 +16,7 @@ atom_style      atomic                        # Required for CHIMES pair style
 atom_modify     sort 0 0.0                    # Prevent sorting (to maintain 3b parent/neighbor relationships)
 atom_modify     map array                     # May improve efficiency
 
-neighbor        0.3 bin                       # A small skin keeps the fastmb cluster lists short
+neighbor        0.3 bin                       # A small skin keeps the csf cluster lists short
 neigh_modify    delay 0 every 1 check yes
 
 ########################################

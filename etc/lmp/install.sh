@@ -16,8 +16,8 @@
 #   ./install.sh FINGERPRINT or TABULATION, currently only 1 or the other are possible.
 #   ./install.sh TABULATION_PROF builds with TABULATION and 4-body subgraph reuse (-DCHIMES_SUBGRAPH_REUSE).
 #   ./install.sh BOTH builds lmp_mpi_chimes_tabulation and lmp_mpi_chimes_tabulation_prof (with profiling).
-#   ./install.sh FASTMB enables the fast evaluation of the 2-, 3- and 4-body terms (pair_style chimesFF fastmb). FASTMB can be
-#   given alone or together with one of the options above, in either order, e.g. ./install.sh TABULATION FASTMB
+#   ./install.sh CSF enables the compressed sparse fiber (CSF) evaluation of the 2-, 3- and 4-body terms (pair_style chimesFF csf). CSF can be
+#   given alone or together with one of the options above, in either order, e.g. ./install.sh TABULATION CSF
 
 echo ""
 echo "Note: This install script assumes: "
@@ -30,18 +30,18 @@ echo ""
 TAB_FLAG=""
 FINGERPRINT_FLAG=""
 DO_BOTH=0
-FASTMB_FLAG=""
+CSF_FLAG=""
 MODE=""
 
-# FASTMB may accompany one of the other options, so the arguments are scanned rather than only $1 read.
+# CSF may accompany one of the other options, so the arguments are scanned rather than only $1 read.
 for opt in "$@"; do
-    if [[ "$opt" == "FASTMB" ]]; then
-        FASTMB_FLAG="-DFASTMB"
-        echo "Enabling FASTMB compilation flag for ChIMES files"
+    if [[ "$opt" == "CSF" ]]; then
+        CSF_FLAG="-DCHIMES_CSF"
+        echo "Enabling CSF compilation flag for ChIMES files"
     elif [[ -z "$MODE" ]]; then
         MODE="$opt"
     else
-        echo "ERROR: Options '$MODE' and '$opt' cannot be combined. Use at most one of: TABULATION, TABULATION_PROF, BOTH or FINGERPRINT (optionally with FASTMB)"
+        echo "ERROR: Options '$MODE' and '$opt' cannot be combined. Use at most one of: TABULATION, TABULATION_PROF, BOTH or FINGERPRINT (optionally with CSF)"
         exit 1
     fi
 done
@@ -60,7 +60,7 @@ elif [[ "$MODE" == "FINGERPRINT" ]]; then
     FINGERPRINT_FLAG="-DFINGERPRINT"
     echo "Enabling FINGERPRINT compilation flag for ChIMES files"
 elif [[ -n "$MODE" ]]; then
-    echo "ERROR: Invalid option '$MODE'. Use only one of: TABULATION, TABULATION_PROF, BOTH or FINGERPRINT (optionally with FASTMB)"
+    echo "ERROR: Invalid option '$MODE'. Use only one of: TABULATION, TABULATION_PROF, BOTH or FINGERPRINT (optionally with CSF)"
     exit 1
 fi
 
@@ -99,7 +99,7 @@ fi
 
 # ********** MODIFIED MAKEFILE HANDLING **********
 # Append the selected compilation flags to the CCFLAGS line of the makefile
-EXTRA_CCFLAGS="$TAB_FLAG $FINGERPRINT_FLAG $FASTMB_FLAG"
+EXTRA_CCFLAGS="$TAB_FLAG $FINGERPRINT_FLAG $CSF_FLAG"
 if [[ -n "${EXTRA_CCFLAGS// /}" ]]; then
     sed -e "/^CCFLAGS[[:space:]]*=/ s|$| $EXTRA_CCFLAGS|" "$MAKEFILE_SRC" > build/${lammps}/src/MAKE/Makefile.mpi_chimes
 else
@@ -172,7 +172,7 @@ mv build/${lammps}/src/lmp_mpi_chimes exe
 
 if [[ "$DO_BOTH" -eq 1 ]]; then
     mv exe/lmp_mpi_chimes exe/lmp_mpi_chimes_tabulation
-    sed -e "/^CCFLAGS[[:space:]]*=/ s|$| -DTABULATION -DCHIMES_PROFILE -DCHIMES_PROFILE_EVERY=10 $FASTMB_FLAG|" "$MAKEFILE_SRC" > build/${lammps}/src/MAKE/Makefile.mpi_chimes
+    sed -e "/^CCFLAGS[[:space:]]*=/ s|$| -DTABULATION -DCHIMES_PROFILE -DCHIMES_PROFILE_EVERY=10 $CSF_FLAG|" "$MAKEFILE_SRC" > build/${lammps}/src/MAKE/Makefile.mpi_chimes
     cd build/${lammps}/src
     make clean-mpi
     make -j 4 mpi_chimes
@@ -195,8 +195,8 @@ else
     echo "Generated LAMMPS executable with basic ChIMES support (no extra flags):"
 fi
 [[ "$DO_BOTH" -eq 1 ]] || echo "${loc}/exe/lmp_mpi_chimes"
-if [ -n "$FASTMB_FLAG" ]; then
-    echo "The fast many-body evaluation is compiled in; select it with: pair_style chimesFF fastmb"
+if [ -n "$CSF_FLAG" ]; then
+    echo "The compressed sparse fiber (CSF) evaluation is compiled in; select it with: pair_style chimesFF csf"
 fi
 echo "See ${loc}/tests for usage examples"
 echo ""

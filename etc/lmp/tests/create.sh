@@ -94,22 +94,22 @@ done
 
 
 
-################# FASTMB
+################# CSF
 
-# The expected output of test_suite-fastmb comes from the default evaluation (pair_style chimesFF)
-# so that the test checks fastmb against it; the FASTMB build runs both.
+# The expected output of test_suite-csf comes from the default evaluation (pair_style chimesFF)
+# so that the test checks csf against it; the CSF build runs both.
 
 echo "..."
-echo "Re-compiling to generate with the FASTMB flag..."
+echo "Re-compiling to generate with the CSF flag..."
 echo ""
 cd ..
 pwd
-./install.sh FASTMB
+./install.sh CSF
 cd - > /dev/null 2>&1
 
-echo "Working on test_suite-fastmb"
-cd test_suite-fastmb
-sed 's/pair_style      chimesFF fastmb/pair_style      chimesFF/' in.lammps > in.default.lammps
+echo "Working on test_suite-csf"
+cd test_suite-csf
+sed 's/pair_style      chimesFF csf/pair_style      chimesFF/' in.lammps > in.default.lammps
 srun -n 36 ../../exe/lmp_mpi_chimes -i in.default.lammps > out.lammps
 rm -f in.default.lammps
 mkdir expected_output > /dev/null 2>&1

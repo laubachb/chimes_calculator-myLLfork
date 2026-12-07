@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare a default and a fastmb single point that also wrote per-atom energies and per-atom virials
+"""Compare a default and a csf single point that also wrote per-atom energies and per-atom virials
 (LAMMPS log and dump from in.peratom); exit status 1 if they differ by more than floating-point roundoff.
 Per-atom quantities are compared as the largest difference divided by the root-mean-square value."""
 import sys

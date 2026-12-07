@@ -1,5 +1,5 @@
 ########################################
-# Single-point energy, forces and virial with the default many-body evaluation or with fastmb.
+# Single-point energy, forces and virial with the default many-body evaluation or with csf.
 # Used by roundoff_check.sh; variables: style, data, param_file, rep, tag and, optionally, scale
 # (a factor applied to the cell and the coordinates; values below 1 compress the system so that some
 # pairs enter the penalty region or fall below the inner cutoff)
