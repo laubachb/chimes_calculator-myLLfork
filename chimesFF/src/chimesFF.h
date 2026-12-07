@@ -211,6 +211,21 @@ inline void chimes3BTmp::resize(int poly_order)
 
 #ifdef CHIMES_CSF
 
+// =============================================================================================
+// Helper classes of the compressed sparse fiber (CSF) evaluation
+// =============================================================================================
+// Four small data holders used by the csf_* members of chimesFF:
+//
+//   chimesCSFVariants       which (pair type, inner cutoff, outer cutoff) combinations exist, and
+//                           which one each slot of each cluster type uses
+//   chimesCSFCache          the basis values and derivatives of every pair, one entry per
+//                           combination above
+//   chimesCSFTree<M>        the coefficients of one cluster type as a prefix tree (M = 3 or 6)
+//   chimesCSFAlignedBuffer  a 64-byte aligned array for the dense tensors of the reuse kernels
+//
+// An overview of the method, the notation and a worked example of a tree are at the start of
+// the CSF section of chimesFF.cpp.
+// =============================================================================================
 // Storage for the compressed sparse fiber (CSF) evaluation (pair_style chimesFF csf), see chimesFF::csf_init.
 
 // A cutoff variant is a (pair type, inner cutoff, outer cutoff) combination used by some slot of some
@@ -237,6 +252,8 @@ inline chimesCSFVariants::chimesCSFVariants() : order(0)
 
 inline int chimesCSFVariants::get(int pair_typ, double inner_cutoff, double outer_cutoff)
 {
+    // Linear search: a parameter file has a handful of variants. Cutoffs are compared exactly
+    // because they are read from the same file entries.
     for (int v = 0; v < cutoff.size(); v++)
         if ((pair_type[v] == pair_typ) && (cutoff[v][0] == inner_cutoff) && (cutoff[v][1] == outer_cutoff))
             return v;
@@ -315,6 +332,8 @@ inline chimesCSFAlignedBuffer::chimesCSFAlignedBuffer() : p(nullptr)
 
 inline void chimesCSFAlignedBuffer::alloc(size_t n)
 {
+    // Over-allocate by 8 doubles (64 bytes) and round the start address up to the next multiple
+    // of 64. p then points to n zero-initialized doubles inside storage.
     storage.assign(n + 8, 0.0);
     p = (double *)(((uintptr_t)storage.data() + 63) & ~(uintptr_t)63);
 }
@@ -724,6 +743,8 @@ public:
     // cluster in the order ij ik jk (3-body) or ij ik il jk jl kl (4-body). A cluster key is the
     // integer csf_cluster_key builds from the atom type indices of a cluster in slot order.
 
+    // Limits and the public interface. The functions are grouped as: set-up and cache, tree
+    // sweeps, 4-body hierarchical reuse, 3-body pair-level reuse, 2-body SIMD batches.
     static const int csf_max_order = 25;   // Largest 3-/4-body polynomial order the batch buffers hold
     static const int csf_lanes     = 8;    // Clusters evaluated together by one sweep: 8 doubles fill one AVX-512 register
 

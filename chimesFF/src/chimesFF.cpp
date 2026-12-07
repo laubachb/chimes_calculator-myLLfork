@@ -6530,6 +6530,11 @@ void chimesFF::compute_4B_from_triplet_reuse(const std::vector<double> & dx, con
 // Compressed sparse fiber (CSF) evaluation (pair_style chimesFF csf)
 ////////////////////////////////////////////////////////////////////////////////
 //
+// OVERVIEW
+// --------
+// CSF stands for compressed sparse fiber, the storage format of the coefficient trees that the
+// 3- and 4-body terms are evaluated from. "csf" is also the pair_style keyword that selects this
+// code, and the prefix of every function and member that belongs to it.
 // Everything from here to the closing #endif is compiled only with -DCHIMES_CSF and is used only when
 // the LAMMPS pair style is given the keyword "csf". compute_2B/compute_3B/compute_4B above are
 // not modified. The functions below evaluate the same polynomial as those functions, term for
@@ -6560,6 +6565,57 @@ void chimesFF::compute_4B_from_triplet_reuse(const std::vector<double> & dx, con
 // (pair_chimes.cpp) adds the derivatives of all clusters that contain a pair and converts the
 // sum to forces and to the virial once per pair.
 //
+// NOTATION (code name <-> symbol in the method description)
+// --------
+//   X_n(r)   G_n(r) = fcut(r) * T_n(s(r)): the Chebyshev polynomial of degree n of the transformed
+//            distance s, already multiplied by the cutoff function fcut. Called "basis value".
+//   D_n(r)   dG_n/dr = fcut'(r) T_n(s) + fcut(r) T_n'(s) ds/dr: its derivative with respect to the
+//            pair distance r.
+//   power    the degree n that one coefficient assigns to one pair. A coefficient with its powers
+//            for all pairs of a cluster is a "term"; the powers together are its "power tuple".
+//   M        number of pairs in a cluster: 3 for a triplet, 6 for a quadruplet.
+//   deriv    dE/dr of one pair of one cluster ("radial derivative"). The force on the two atoms
+//            of the pair is -/+ deriv * (pair vector)/r, formed by the caller.
+//
+// Cluster energy (the quantity every kernel below computes, in a different order of operations):
+//
+//     E = sum over terms t of  coeff[t] * X_{p(t,0)}(r_0) * X_{p(t,1)}(r_1) * ... * X_{p(t,M-1)}(r_{M-1})
+//
+// where p(t,m) is the power of term t for pair m and r_m is the distance of pair m.
+//
+// CALL SEQUENCE (the caller is PairCHIMES in etc/lmp/src/pair_chimes.cpp)
+// --------
+//   once, after the parameter file is read:
+//       csf_init()                 trees, cutoff variants, 2-body tables
+//       csf_init_4B_reuse()        optional: dense 4-body tensors
+//       csf_init_3B_reuse()        optional: dense 3-body tensors
+//   whenever the neighbor lists are rebuilt:
+//       csf_resize_cache(npairs)   size the pair cache for the new set of pairs
+//   every step:
+//       csf_compute_2B_batch()     2-body term, 8 pairs per call
+//       csf_fill_cache()           once per pair: X and D
+//       csf_compute_3B_reuse()     or csf_compute_batch(3, ...) / csf_compute_cluster(3, ...)
+//       csf_compute_4B_reuse()     or csf_compute_batch(4, ...) / csf_compute_cluster(4, ...)
+//
+// WHICH KERNEL EVALUATES WHICH TERM
+// --------
+//   term     default with "csf"                       fallback (keyword, or automatic)
+//   2-body   csf_compute_2B_batch                     compute_2B (no2bsimd; penalty region)
+//   3-body   csf_compute_3B_reuse (pair-level reuse)  csf_compute_batch -> csf_sweep_batch (nok3)
+//   4-body   csf_compute_4B_reuse (hierarchical)      csf_compute_batch -> csf_sweep_batch (nok4)
+//   any      -                                        csf_compute_cluster -> csf_sweep (nosimd)
+//
+// The tree sweeps (csf_sweep, csf_sweep_batch) work for every parameter file. The reuse kernels
+// need a dense copy of the coefficient tensor and are limited to small numbers of powers per
+// pair; their init functions return the reason when they cannot be used.
+//
+// WHY THE RESULTS ARE THE SAME
+// --------
+// No coefficient, cutoff or polynomial is changed and nothing is truncated. Each kernel regroups
+// the sum above (common factors are taken out of brackets) or changes the order in which clusters
+// are visited. Floating-point addition is not associative, so results differ from compute_3B and
+// compute_4B in the last digits (relative differences of about 1e-13), which is also the size of
+// the difference the default code shows between two MPI rank counts.
 // Vocabulary used in the comments below:
 //   slot      position of a pair inside a cluster, in the order the calculator uses:
 //             3-body: 0 ij, 1 ik, 2 jk.  4-body: 0 ij, 1 ik, 2 il, 3 jk, 4 jl, 5 kl.
@@ -6572,6 +6628,41 @@ void chimesFF::compute_4B_from_triplet_reuse(const std::vector<double> & dx, con
 
 namespace
 {
+    // ---------------------------------------------------------------------------------------------
+    // PART 1: the coefficient tree and its sweeps
+    // ---------------------------------------------------------------------------------------------
+    //
+    // Example of a tree. Take a 3-body cluster type with four terms, written as (power of pair 0,
+    // power of pair 1, power of pair 2) : coefficient, already in sorted order:
+    //
+    //     (1,1,0) : c1      (1,1,2) : c2      (1,2,0) : c3      (2,0,1) : c4
+    //
+    // The first three terms share the power 1 for pair 0, and the first two also share the power 1
+    // for pair 1. The tree stores each shared prefix once:
+    //
+    //     level 0 (pair 0):   1 ------------------   2
+    //                         |                  |   |
+    //     level 1 (pair 1):   1 ------   2       |   0
+    //                         |      |   |           |
+    //     level 2 (pair 2):   0      2   0           1
+    //     coefficient:        c1     c2  c3          c4
+    //
+    // As arrays (see chimesCSFTree in chimesFF.h):
+    //
+    //     power[0] = {1, 2}          child[0] = {0, 2, 3}       nroots = 2
+    //     power[1] = {1, 2, 0}       child[1] = {0, 2, 3, 4}
+    //     power[2] = {0, 2, 0, 1}    coeff    = {c1, c2, c3, c4}
+    //
+    // The energy is then evaluated from the leaves upward as
+    //
+    //     E = X0[1] * ( X1[1] * (c1*X2[0] + c2*X2[2]) + X1[2] * (c3*X2[0]) ) + X0[2] * ( X1[0] * (c4*X2[1]) )
+    //
+    // where Xm[n] is the basis value of degree n of pair m. The default code forms the four products
+    // c*X0*X1*X2 separately (12 multiplications); the tree needs 9. The saving grows with the number
+    // of terms: the published Carbon-2.0 Large 4-body tensor has 3,426 terms (leaves), 989 nodes one
+    // level above the leaves, and 4 nodes at level 0.
+    //
+    // The order of the levels is the order of the pair columns in the parameter file.
     // Build the coefficient tree of one cluster type from its powers (file column order) and
     // coefficients. Terms are sorted by their power tuples, so terms with equal leading powers
     // become one path that forks where the powers first differ.
@@ -6579,6 +6670,8 @@ namespace
     template <int M>
     chimesCSFTree<M> csf_build_tree(const vector<vector<int> > & powers, const vector<double> & params, int ncoeffs)
     {
+        // One term: its M powers and its coefficient. std::array compares lexicographically, which is
+        // the order the sort below needs.
         typedef pair<array<unsigned char, M>, double> csf_term;
 
         // Layout of the tree (see chimesCSFTree in chimesFF.h): level k holds one node for every
@@ -6610,6 +6703,9 @@ namespace
         {
             // First level at which this term leaves the previous term's path
 
+            // k0 = number of leading powers this term has in common with the previous term. Because the
+            // terms are sorted, the nodes for those k0 levels are the most recently added ones and are
+            // reused as they are.
             int k0 = 0;
 
             if (t > 0)
@@ -6642,11 +6738,26 @@ namespace
         for (int k = 0; k < M-1; k++)
             tree.child[k].push_back(tree.power[k+1].size());
 
+        // The level-0 nodes have no parent; the sweeps loop over them explicitly.
         tree.nroots = tree.power[0].size();
 
         return tree;
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Scalar sweep (one cluster at a time; used with the keyword "nosimd")
+    // ---------------------------------------------------------------------------------------------
+    // A node receives from each child a short vector and returns a vector of the same kind:
+    //
+    //     entry 0      value of the subtree: sum over the terms below the node of
+    //                  coeff * (basis values of this level and all deeper levels)
+    //     entry 1      the same sum with this level's basis value X replaced by its derivative D,
+    //                  i.e. the derivative with respect to this level's pair distance
+    //     entry 1+j    the derivative with respect to the pair distance of level K+j (j >= 1)
+    //
+    // Derivatives with respect to levels above the node (closer to the root) are not carried: they
+    // are formed later, by the ancestor at that level, from entry 0. This is why a node at level K
+    // needs only M-K+1 multiplications instead of the M+1 a full product-rule evaluation would take.
     // Sweep of the tree below one node at level K. On return out[0] holds the value of the subtree
     // (the sum of its terms, each divided by the polynomials of levels 0..K-1) and out[1+j] its
     // derivative with respect to the distance of level K+j. X[m] and D[m] are the cached
@@ -6677,6 +6788,8 @@ namespace
 
         static inline void eval(const chimesCSFTree<M> & tree, int n, const double *const *X, const double *const *D, double *out, csf_flag<true>)
         {
+            // p = degree of the last pair's polynomial in this term. The leaf index n is also the index of
+            // the term's coefficient.
             const int p = tree.power[M-1][n];
 
             out[0] = tree.coeff[n] * X[M-1][p];
@@ -6717,6 +6830,8 @@ namespace
         }
     };
 
+    // After the sum over the level-0 nodes, acc[0] is the cluster energy and acc[1+m] is dE/dr of
+    // the pair in parameter-file column m.
     // Energy and derivatives of one cluster: sum the root subtrees
 
     template <int M>
@@ -6740,6 +6855,13 @@ namespace
             deriv_by_column[m] = acc[1+m];
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Lane-batched sweep (csf_lanes clusters at a time; the default tree sweep)
+    // ---------------------------------------------------------------------------------------------
+    // "Lane" = one element of a SIMD register. With AVX-512 a register holds 8 doubles, so 8
+    // clusters of the same type are evaluated by the same sequence of instructions, each in its own
+    // lane. This works because the clusters share the tree (same powers, same coefficients) and
+    // differ only in their basis values.
     // Lane-batched sweep: W clusters of one type walk the tree together, one per vector lane.
     // Xs and Ds hold the cached polynomials lane-minor, Xs[(column*norder + power)*W + lane].
     // out holds, for each lane, the subtree value and its derivatives with respect to levels
@@ -6759,6 +6881,8 @@ namespace
     {
         static inline void eval(const chimesCSFTree<M> & tree, int n, const double *Xs, const double *Ds, int norder, double *out)
         {
+            // acc[j*W + w]: sum over the children, entry j (0 = value, j >= 1 = derivative with respect to
+            // level K+j), lane w. 64-byte alignment lets the compiler use aligned 512-bit loads and stores.
             alignas(64) double acc[(M-K)*csf_W];
 
             for (int i = 0; i < (M-K)*csf_W; i++)
@@ -6797,6 +6921,9 @@ namespace
         {
             for (int c = tree.child[K][n]; c < tree.child[K][n+1]; c++)
             {
+                // Leaf c contributes coeff * X (value) and coeff * D (derivative with respect to the last
+                // pair). Folding the leaves into their parent avoids one function level and one temporary
+                // vector per leaf; most nodes of a tree are leaves.
                 const double  coeff = tree.coeff[c];
                 const int     p     = tree.power[M-1][c];
                 const double *x     = &Xs[((M-1)*norder + p)*csf_W];
@@ -6833,6 +6960,8 @@ namespace
     template <int M>
     inline void csf_sweep_batch(const chimesCSFTree<M> & tree, const double *Xs, const double *Ds, int norder, double *energy, double *deriv_by_column)
     {
+        // root[j*W + w]: entry j of the sum over the level-0 nodes for lane w (j = 0: energy,
+        // j = 1+m: derivative with respect to the pair in column m)
         alignas(64) double root[(M+1)*csf_W];
 
         for (int i = 0; i < (M+1)*csf_W; i++)
@@ -6861,6 +6990,9 @@ namespace
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// PART 2: set-up for one parameter file
+// ---------------------------------------------------------------------------------------------
 string chimesFF::csf_init()
 {
     // Tabulate the cutoff variant used by every slot of every 3- and 4-body cluster type, build the
@@ -6886,6 +7018,8 @@ string chimesFF::csf_init()
 
     if (csf_variants_3b.order > 0)
     {
+        // Cutoff variants first, then one tree per triplet type of the parameter file (index t, the "trip_idx" of compute_3B).
+        // chimes_3b_powers[t][c][m] is the power of coefficient c for pair column m.
         csf_init_variants(3, csf_variants_3b);
 
         for (int t = 0; t < chimes_3b_params.size(); t++)
@@ -6894,6 +7028,7 @@ string chimesFF::csf_init()
 
     if (csf_variants_4b.order > 0)
     {
+        // The same for the 4-body term: one tree per quadruplet type, six levels
         csf_init_variants(4, csf_variants_4b);
 
         for (int q = 0; q < chimes_4b_params.size(); q++)
@@ -6925,6 +7060,19 @@ string chimesFF::csf_init()
     return "";
 }
 
+// ---------------------------------------------------------------------------------------------
+// PART 3: 3-body term by pair-level reuse
+// ---------------------------------------------------------------------------------------------
+// The tree sweep shares work between the terms of ONE cluster. This kernel also shares work
+// between DIFFERENT clusters: all triangles (i,j,k) that contain the same pair (i,j) need the
+// same contraction of the coefficient tensor with the basis values of (i,j). In a dense liquid a
+// pair belongs to about 7 to 11 triangles, so that contraction is done once instead of 7 to 11
+// times.
+//
+// Cost in multiply-adds, with n = powers per pair and NP = n rounded up to 8:
+//     once per (i,j) pair with at least one active triangle:   2 * n * n * NP   (M and Md)
+//     per triangle:                                            3 * n * NP + 4 * NP
+// All loops have a fixed length that is a multiple of 8, so they run as full vector operations.
 string chimesFF::csf_init_3B_reuse()
 {
     // Hold the 3-body coefficient tensor of every cluster type densely, each jk row padded with zeros
@@ -6982,6 +7130,7 @@ string chimesFF::csf_init_3B_reuse()
         const vector<int> & mapped_pair_idx = pair_int_trip_map[key];
         chimesCSFAlignedBuffer & dense = csf_3b_dense[key];
 
+        // Zero-initialized; entries without a term in the parameter file stay zero and add nothing
         dense.alloc((size_t)nbasis*nbasis*stride);
 
         for (int c = 0; c < ncoeffs_3b[trip_idx]; c++)
@@ -7041,6 +7190,14 @@ void chimesFF::csf_compute_3B_reuse(int ntriangles, const int *keys, const int *
         csf_3B_reuse_run<16>(ntriangles, keys, pair_idxs, pair_deriv, energy);
 }
 
+// The kernel itself. Structure:
+//
+//     for each run of consecutive triangles with the same (i,j) pair and the same type:
+//         for each triangle (i,j,k) in the run that is inside all cutoffs:
+//             the first time: contract the tensor with X_ij and D_ij  ->  M, Md   (once per run)
+//             contract M and Md with X_ik and D_ik                    ->  u, t, ud
+//             dot products with X_jk and D_jk                         ->  E and three derivatives
+//         store the summed dE/dr_ij of the run
 template <int NP>
 void chimesFF::csf_3B_reuse_run(int ntriangles, const int *keys, const int *pair_idxs, double *pair_deriv, double & energy)
 {
@@ -7075,6 +7232,9 @@ void chimesFF::csf_3B_reuse_run(int ntriangles, const int *keys, const int *pair
     {
         // A run of triangles of one type on one pair (i,j)
 
+        // The run is identified by the pair index of slot 0 (ij) and by the type key. The key must be
+        // part of the test because, with several elements, triangles on one pair can have third atoms
+        // of different elements and then use different coefficient tensors.
         const int key  = keys[run_begin];
         const int p_ij = pair_idxs[3*run_begin];
 
@@ -7162,6 +7322,7 @@ void chimesFF::csf_3B_reuse_run(int ntriangles, const int *keys, const int *pair
                     nmatrices++;
                 }
 
+                // From here on: one triangle, using the matrices of its run
                 nevaluated++;
 
                 const double *x_ik = data + off_ik;
@@ -7191,6 +7352,7 @@ void chimesFF::csf_3B_reuse_run(int ntriangles, const int *keys, const int *pair
                 {
                     // Not restrict-qualified: the rows were written through M and Md in this run, and
                     // block-scope restrict pointers into them let the compiler read them stale
+                    // Row b of the two matrices (index b belongs to the ik pair, the position in the row to jk)
                     const double *M_b  = M  + b*NP;
                     const double *Md_b = Md + b*NP;
                     const double  xb   = x_ik[b];
@@ -7218,6 +7380,8 @@ void chimesFF::csf_3B_reuse_run(int ntriangles, const int *keys, const int *pair
                     g_ij += ud[c] * xc[c];
                 }
 
+                // dE/dr_ik and dE/dr_jk are stored now: these pairs differ from triangle to triangle. The ij
+                // pair is the same for the whole run, so its derivative is summed locally.
                 energy_sum += e;
                 G_ij       += g_ij;
 
@@ -7240,6 +7404,12 @@ void chimesFF::csf_3B_reuse_run(int ntriangles, const int *keys, const int *pair
     energy += energy_sum;
 }
 
+// ---------------------------------------------------------------------------------------------
+// PART 4: 2-body term in SIMD batches
+// ---------------------------------------------------------------------------------------------
+// The 2-body energy of a pair is fcut(r) * sum_n c_n T_n(s(r)). Nothing is shared between pairs,
+// so the gain here comes only from evaluating 8 pairs per instruction. The polynomials are not
+// cached: T_n is generated by its three-term recurrence and used immediately.
 void chimesFF::csf_init_2B()
 {
     // Dense 2-body coefficients by Chebyshev index (compute_2B multiplies coefficient c by
@@ -7304,6 +7474,7 @@ void chimesFF::csf_compute_2B_batch(int pair_typ, int npairs, const double *dx, 
     // E = fcut(r) sum_n c_n T_n(x(r)), with dT_n/dr = n U_{n-1}(x) dx/dr. Lanes beyond npairs repeat
     // the last pair and their results are discarded.
 
+    // Constants of this pair type (the same for all lanes)
     const int     norder  = csf_2b_norder;
     const double *coeff   = &csf_2b_coeff  [(size_t)pair_typ*norder];
     const double *coeff_n = &csf_2b_coeff_n[(size_t)pair_typ*norder];
@@ -7333,6 +7504,7 @@ void chimesFF::csf_compute_2B_batch(int pair_typ, int npairs, const double *dx, 
     #pragma omp simd
     for (int w = 0; w < csf_lanes; w++)
     {
+        // exprlen = exp(-r/lambda); x = transformed distance in [-1,1]; dx_dr = dx/dr by the chain rule
         double exprlen = exp(-1*r[w]/morse);
         double x       = (exprlen - x_avg)/x_diff;
 
@@ -7427,6 +7599,13 @@ void chimesFF::csf_compute_2B_batch(int pair_typ, int npairs, const double *dx, 
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// PART 5: cutoff variants and the per-pair basis cache
+// ---------------------------------------------------------------------------------------------
+// The default code computes the Chebyshev polynomials and the cutoff function of all pairs of a
+// cluster inside compute_3B/compute_4B, i.e. once per cluster. A pair belongs to many clusters
+// (about 135 quadruplets for liquid carbon with the Carbon-2.0 Large model), so the same values
+// are recomputed that many times per step. The cache stores them once per pair and step.
 void chimesFF::csf_init_variants(int nbody, chimesCSFVariants & variants)
 {
     // For each ordered cluster of atom types (key), record the (pair type, inner cutoff, outer cutoff)
@@ -7449,6 +7628,7 @@ void chimesFF::csf_init_variants(int nbody, chimesCSFVariants & variants)
     const int (*slot_atoms)[2]   = (nbody == 3) ? slot_atoms_3b : slot_atoms_4b;
     const int   nkeys            = csf_ncluster_keys(nbody);
 
+    // slot_variant[key][slot] is filled below; by_pair_type is filled at the end of the function
     variants.slot_variant.assign(nkeys, vector<int>(npairs, -1));
     variants.by_pair_type.assign(chimes_2b_cutoff.size(), vector<int>());
 
@@ -7466,11 +7646,15 @@ void chimesFF::csf_init_variants(int nbody, chimesCSFVariants & variants)
             remainder  /= natmtyps;
         }
 
+        // Index of the parameter-file cluster type for this ordering of atom types (-1 if the type is
+        // excluded). Several keys (permutations of the same elements) map to one cluster type.
         int clu_idx = (nbody == 3) ? atom_int_trip_map[key] : atom_int_quad_map[key];
 
         if (clu_idx < 0)    // Excluded cluster type
             continue;
 
+        // mapped_pair_idx[slot] = parameter-file pair column of that slot for this ordering of the atom
+        // types. This is the permutation that makes the model invariant to the order of the atoms.
         const vector<int> & mapped_pair_idx = (nbody == 3) ? pair_int_trip_map[key] : pair_int_quad_map[key];
 
         // For slot s: its parameter-file column, the pair type of its two atoms, and the cutoffs
@@ -7499,6 +7683,8 @@ void chimesFF::csf_resize_cache(int npairs)
     // is one flat array per body order: entry (pair, variant) holds stride = 2*(order+1) doubles,
     // X_0..X_order then D_0..D_order. offset = -1 marks an entry that is not filled.
 
+    // The 3-body and the 4-body term have separate caches because their polynomial orders and
+    // cutoffs differ. offset is reset to -1 (not filled); data keeps its capacity between calls.
     chimesCSFCache    *caches[2]   = {&csf_cache_3b,    &csf_cache_4b};
     chimesCSFVariants *variants[2] = {&csf_variants_3b, &csf_variants_4b};
 
@@ -7527,6 +7713,8 @@ void chimesFF::csf_fill_cache_one(chimesCSFCache & cache, const chimesCSFVariant
 {
     // Same polynomials and cutoff function as compute_3B/compute_4B, stored once per (pair, variant)
 
+    // norder values of X and norder values of D per entry; only the variants that belong to this
+    // pair's type are filled
     const int           norder = variants.order + 1;
     const vector<int> & vlist  = variants.by_pair_type[pair_typ];
 
@@ -7570,6 +7758,7 @@ void chimesFF::csf_fill_cache_one(chimesCSFCache & cache, const chimesCSFVariant
     }
 }
 
+// Small lookups used by the caller ---------------------------------------------------------
 int chimesFF::csf_pair_type(int typ_idx_1, int typ_idx_2)
 {
     return atom_int_pair_map[typ_idx_1*natmtyps + typ_idx_2];
@@ -7577,6 +7766,8 @@ int chimesFF::csf_pair_type(int typ_idx_1, int typ_idx_2)
 
 int chimesFF::csf_cluster_key(int nbody, const int *typ_idxs)
 {
+    // key = t_0 * n^(nbody-1) + ... + t_(nbody-1), with n = natmtyps and t_a the type index of atom a:
+    // the atom types read as the digits of a base-n number.
     // Same integer as compute_3B/compute_4B build to index atom_int_trip_map/atom_int_quad_map
 
     int key = 0;
@@ -7619,6 +7810,9 @@ bool chimesFF::csf_cluster_active(int nbody, int key, const int *pair_idxs)
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------
+// PART 6: entry points of the tree sweeps
+// ---------------------------------------------------------------------------------------------
 bool chimesFF::csf_compute_cluster(int nbody, int key, const int *pair_idxs, double & energy, double *deriv)
 {
     // Energy and distance derivatives of one cluster by one sweep of its coefficient tree, with the
@@ -7671,6 +7865,27 @@ bool chimesFF::csf_compute_cluster(int nbody, int key, const int *pair_idxs, dou
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------
+// PART 7: 4-body term by hierarchical reuse
+// ---------------------------------------------------------------------------------------------
+// The list of quadruplets of one owner atom i has a nested structure:
+//
+//     pair (i,j)
+//         triangle (i,j,k)            several per pair
+//             tetrahedron (i,j,k,l)   several per triangle
+//
+// All tetrahedra under one pair share the basis values of (i,j); all tetrahedra under one
+// triangle also share those of (i,k) and (j,k). The kernel contracts the 6-index coefficient
+// tensor with one pair at a time, in that order, and keeps each partial result for as long as
+// the pair or the triangle stays the same.
+//
+// Cost in multiply-adds, with n = powers per pair:
+//     once per (i,j) run:      n^6 (T1)            + n^6 (ij derivative)     [about half with symmetry]
+//     once per triangle:       n^5 (T2) + n^4 (R)  + 2 n^5 (V and W2)
+//     per tetrahedron:         about 3 n^3
+// The default code spends (number of terms) * 42 multiplications per tetrahedron. The kernel
+// pays off when a pair has many triangles and a triangle many tetrahedra, which is the case for
+// the cutoffs of the published 4-body models.
 string chimesFF::csf_init_4B_reuse(bool use_symmetry)
 {
     // Hold the 4-body coefficient tensor of every cluster type densely, in the face-first slot
@@ -7711,6 +7926,7 @@ string chimesFF::csf_init_4B_reuse(bool use_symmetry)
 
     const int    nkeys = csf_ncluster_keys(4);
     const int    nbasis = csf_4b_nbasis;
+    // n6 = entries of one dense tensor. One tensor is stored per key (ordered atom types).
     const size_t n6 = (size_t)nbasis*nbasis*nbasis*nbasis*nbasis*nbasis;
 
     csf_4b_dense.resize(nkeys);
@@ -7737,6 +7953,9 @@ string chimesFF::csf_init_4B_reuse(bool use_symmetry)
             size_t linear = 0;
 
             for (int k = 0; k < 6; k++)
+                // face_first[k] = calculator slot stored at tensor position k; mapped_pair_idx turns the slot
+                // into the parameter-file column whose power is read. The first position (ij) is the most
+                // significant digit, so dense + a*n^5 is the slab for ij power a.
                 linear = linear*nbasis + chimes_4b_powers[quad_idx][c][mapped_pair_idx[face_first[k]]];
 
             dense.p[linear] += chimes_4b_params[quad_idx][c];
@@ -7757,6 +7976,8 @@ string chimesFF::csf_init_4B_reuse(bool use_symmetry)
         const size_t n2 = (size_t)nbasis*nbasis;
         bool symmetric = use_symmetry && (nbasis >= 4);
 
+        // Compare entry (a, bc, de, f) with entry (a, de, bc, f) for all de > bc. The loops stop at the
+        // first difference.
         for (size_t a = 0; (a < nbasis) && symmetric; a++)
             for (size_t bc = 0; (bc < n2) && symmetric; bc++)
                 for (size_t de = bc+1; (de < n2) && symmetric; de++)
@@ -7822,6 +8043,22 @@ void chimesFF::csf_compute_4B_reuse(int key, int nclusters, const int *atoms, co
     }
 }
 
+// The kernel itself. Structure (forward contractions on the left, derivatives on the right):
+//
+//     for each run of tetrahedra with the same (i,j):
+//         T1 = tensor . X_ij                                   W2 = 0
+//         for each triangle (i,j,k) in the run:
+//             T2 = T1 . X_ik ;  R = T2 . X_jk                  W = 0
+//             for each tetrahedron (i,j,k,l) on the triangle:
+//                 E += R . X_il . X_jl . X_kl                  dE/dr_il, dE/dr_jl, dE/dr_kl
+//                                                              W += X_il (x) X_jl (x) X_kl
+//             V = T1 . W                                       dE/dr_ik, dE/dr_jk from V
+//                                                              W2 += X_ik (x) X_jk (x) W
+//         dE/dr_ij = D_ij . (tensor . W2)
+//
+// "." is a contraction (sum over the shared indices) and "(x)" an outer product. The right-hand
+// column is reverse-mode differentiation of the left-hand column: W and W2 collect, for each
+// entry of R and T1, how much the energy of the run depends on it.
 template <int NA>
 void chimesFF::csf_4B_reuse_run(int key, int nclusters, const int *atoms, const int *pair_idxs, double *pair_deriv, double & energy)
 {
@@ -7840,6 +8077,7 @@ void chimesFF::csf_4B_reuse_run(int key, int nclusters, const int *atoms, const 
     //   - ij: per run, from the tensor contracted with W2 = sum_triangles X_ik X_jk W.
     // Each derivative is thus formed once per pair occurrence in the run, not once per tetrahedron.
 
+    // Powers of NA, the sizes of the partially contracted tensors
     constexpr int N2 = NA*NA, N3 = N2*NA, N4 = N3*NA, N5 = N4*NA;
 
     const chimesCSFCache & cache  = csf_cache_4b;
@@ -7848,6 +8086,8 @@ void chimesFF::csf_4B_reuse_run(int key, int nclusters, const int *atoms, const 
 
     const bool symmetric = csf_4b_symmetric[key];
 
+    // __restrict tells the compiler that these arrays do not overlap, which it needs in order to
+    // vectorize the loops that read one and write another
     const double *__restrict dense = csf_4b_dense[key].p;
     double *__restrict T1 = csf_4b_T1.p;
     double *__restrict W2 = csf_4b_W2.p;
@@ -7940,6 +8180,7 @@ void chimesFF::csf_4B_reuse_run(int key, int nclusters, const int *atoms, const 
             }
         }
 
+        // Loop over the triangles (faces) of this run
         int face_begin = run_begin;
 
         while (face_begin < run_end)
@@ -8197,6 +8438,7 @@ void chimesFF::csf_4B_reuse_run(int key, int nclusters, const int *atoms, const 
 
         pair_deriv[run_pairs[0]] += G_ij;
 
+        // Next (i,j) run
         run_begin = run_end;
     }
 
@@ -8227,6 +8469,9 @@ void chimesFF::csf_memory(size_t & cache_bytes, size_t & tree_bytes)
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// PART 8: SIMD batch entry point of the tree sweep
+// ---------------------------------------------------------------------------------------------
 void chimesFF::csf_compute_batch(int nbody, int key, const int *pair_idxs, int nclusters, double *energy, double *deriv)
 {
     // Energies and distance derivatives of up to csf_lanes clusters of one type, which share one
@@ -8244,6 +8489,8 @@ void chimesFF::csf_compute_batch(int nbody, int key, const int *pair_idxs, int n
 
     // Gather the cached polynomials into the lanes: Xs[(column*norder + power)*lanes + lane]
 
+    // Stack buffers sized for the largest case (6 pairs, csf_max_order+1 powers, csf_lanes lanes);
+    // only the first npairs*norder*csf_lanes entries are used
     alignas(64) double Xs[6*(csf_max_order+1)*csf_lanes];
     alignas(64) double Ds[6*(csf_max_order+1)*csf_lanes];
 

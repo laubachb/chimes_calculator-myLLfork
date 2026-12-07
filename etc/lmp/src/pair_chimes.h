@@ -83,6 +83,8 @@ namespace LAMMPS_NS
 #ifdef CHIMES_CSF
 			// Compressed sparse fiber (CSF) evaluation (pair_style chimesFF csf)
 
+			// Switches. use_csf is set by the keyword "csf"; the others default to true and are turned
+			// off by the keyword given in brackets, for testing one component at a time.
 			bool                use_csf;             // Evaluate the 3- and 4-body terms through the chimesFF pair cache
 			bool                csf_simd;            // Sweep clusters of one type in SIMD batches (keyword nosimd: one at a time)
 			bool                csf_rips;            // Build cluster lists by bitset intersection (keyword norips: the nested loops of build_mb_neighlists)
@@ -93,6 +95,7 @@ namespace LAMMPS_NS
 			bool                csf_2b_simd;         // 2-body term in SIMD batches per pair type (keyword no2bsimd: one compute_2B call per pair)
 			bool                csf_warned_self_image; // The fall-back to build_mb_neighlists has been reported once
 
+			// Pair registry (rebuilt with the neighbor lists) and per-step pair geometry
 			std::vector<int>    csf_pair_i;          // [pair idx] local index of the first atom of a registered pair (i < j)
 			std::vector<int>    csf_pair_j;          // [pair idx] local index of the second atom
 			std::vector<double> csf_pair_r;          // [pair idx] pair distance
@@ -101,12 +104,14 @@ namespace LAMMPS_NS
 			std::vector<int>    csf_4mer_pair_idx;   // [4mer idx*6 + slot]
 			std::vector<long long> csf_registry_keys; // Open-addressing hash table of the registered pairs: pair key, -1 if empty
 			std::vector<int>       csf_registry_vals; // Pair index of the pair stored in the same table slot
+			// Work arrays of the 3- and 4-body kernels
 			std::vector<std::vector<int> > csf_batches; // [cluster key] clusters waiting for a full SIMD batch
 			std::vector<double> csf_pair_deriv;      // [pair idx] dE/dr accumulated by the hierarchical 4-body kernel
 			std::vector<int>    csf_4b_atoms;        // [cluster*4 + a] atoms of the active clusters of one key, list order
 			std::vector<int>    csf_4b_pair_idxs;    // [cluster*6 + slot] their slot pair indices
 			std::vector<int>    csf_3b_keys;         // [triangle, evaluation order] cluster key
 			std::vector<int>    csf_3b_pairs;        // [triangle*3 + slot] pair indices of the slots ij, ik, jk
+			// Tables and batch buffers of the 2-body SIMD kernel (one buffer per ChIMES pair type)
 			std::vector<int>    csf_2b_pair_type;    // [type idx i*natmtyps + type idx j] ChIMES pair type
 			std::vector<double> csf_2b_batch_min;    // [pair type] smallest distance evaluated in a batch (below: compute_2B, which handles the penalty)
 			std::vector<double> csf_2b_outer;        // [pair type] outer cutoff

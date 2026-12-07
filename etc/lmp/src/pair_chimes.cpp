@@ -1911,6 +1911,45 @@ if (vflag_fdotr)
 
 #ifdef CHIMES_CSF
 
+// =============================================================================================
+// Compressed sparse fiber (CSF) evaluation: the LAMMPS side
+// =============================================================================================
+// The functions from here to the closing #endif are used only with "pair_style chimesFF csf".
+// The numerical kernels are in chimesFF (chimesFF/src/chimesFF.cpp, section "Compressed sparse
+// fiber (CSF) evaluation"); the functions here prepare their input from the LAMMPS data
+// structures and turn their output into forces, energy and virial.
+//
+// What happens in one call of compute() with csf:
+//
+//   only when LAMMPS has rebuilt its neighbor list (neighbor->ago == 0):
+//     build_csf_neighlists()       lists of triplets and quadruplets (neighborlist_3mers/4mers)
+//     build_csf_pair_registry()    one index per distinct atom pair that occurs in those lists
+//     build_csf_3B_order()         triangles in the order the 3-body reuse kernel needs
+//   every step:
+//     compute_csf_2B()             1- and 2-body terms
+//     [loop in compute()]          distance, pair vector and basis cache of every registered pair
+//     compute_csf_3B_reuse()       3-body term           (or compute_csf(3): tree sweep)
+//     compute_csf_4B_reuse()       4-body term           (or compute_csf(4): tree sweep)
+//
+// Data that connects these steps:
+//
+//   pair index       position of a pair in csf_pair_i/j/r/dr and in the basis cache of chimesFF
+//   csf_3mer_pair_idx, csf_4mer_pair_idx
+//                    for every cluster and slot: 2*(pair index) + direction bit
+//   csf_pair_deriv   dE/dr per pair index, summed over clusters by the reuse kernels
+//
+// Parallel runs: a cluster is evaluated by exactly one MPI rank, the rank that owns the atom
+// with the smallest ownership key among its atoms. Forces on ghost atoms are sent back to their
+// owners by LAMMPS (newton on is required by this pair style), so adding a force to a ghost atom
+// here is correct.
+//
+// The kernels return dE/dr for each pair. For a pair (a,b) with vector d = x_b - x_a and
+// distance r, the contributions are
+//
+//     f_a += (dE/dr) d / r        f_b -= (dE/dr) d / r        virial -= (dE/dr) d (x) d / r
+//
+// which is what every "fscalar" loop below does (fscalar = (dE/dr) / r).
+// =============================================================================================
 void PairCHIMES::report_csf_instrumentation()
 {
 	// CHIMES_TIMING=1: seconds spent in each phase, maximum and mean over ranks.
@@ -1919,6 +1958,8 @@ void PairCHIMES::report_csf_instrumentation()
 
 	if (csf_timing)
 	{
+		// Timers of this rank; reduced to the maximum and the sum over ranks and printed by rank 0.
+		// A large difference between maximum and mean indicates uneven work between ranks.
 		double local[6] = {csf_time_neighlist, csf_time_registry, csf_time_cache, csf_time_2b, csf_time_3b, csf_time_4b};
 		double maxima[6], sums[6];
 
@@ -1936,6 +1977,7 @@ void PairCHIMES::report_csf_instrumentation()
 
 	if (use_csf && getenv("CHIMES_MEMORY") && (atoi(getenv("CHIMES_MEMORY")) > 0))
 	{
+		// Bytes of a vector of vectors: the outer array plus the heap block of every inner vector
 		auto list_bytes = [](const std::vector<std::vector<int> > & lists) -> double
 		{
 			double bytes = lists.capacity() * sizeof(std::vector<int>);
@@ -1955,6 +1997,8 @@ void PairCHIMES::report_csf_instrumentation()
 		for (int k = 0; k < csf_batches.size(); k++)
 			batch_bytes += csf_batches[k].capacity() * sizeof(int);
 
+		// Order: 3-body list, 4-body list, slot pair indices, pair registry, basis cache, batch lists
+		// (plus 4-body reuse storage, added below), coefficient trees, process high-water mark
 		double local[8] = {
 			list_bytes(neighborlist_3mers),
 			list_bytes(neighborlist_4mers),
@@ -1968,6 +2012,7 @@ void PairCHIMES::report_csf_instrumentation()
 			local[5] += (double)chimes_calculator.csf_4B_reuse_bytes()
 			          + (double)(csf_pair_deriv.capacity() * sizeof(double) + (csf_4b_atoms.capacity() + csf_4b_pair_idxs.capacity()) * sizeof(int));
 
+		// VmHWM = peak resident set size of the process in kB, as reported by the Linux kernel
 		if (FILE *fp = fopen("/proc/self/status", "r"))
 		{
 			char line[256];
@@ -2032,6 +2077,9 @@ void PairCHIMES::report_csf_instrumentation()
 	}
 }
 
+// ---------------------------------------------------------------------------------------------
+// Cluster lists
+// ---------------------------------------------------------------------------------------------
 bool PairCHIMES::build_csf_neighlists()
 {
 	// ChIMES clusters are the sets of atoms in which every pair lies within the (padded) many-body
@@ -2072,6 +2120,9 @@ bool PairCHIMES::build_csf_neighlists()
 	double cut_max_sq = std::max(cut_3b_sq, cut_4b_sq);
 	bool   do_4b = chimes_calculator.poly_orders[2] > 0;
 
+	// 0x9E3779B97F4A7C15 = floor(2^64 / golden ratio), the multiplier of Fibonacci hashing. It is
+	// odd, so the multiplication modulo 2^64 is one-to-one: two different tags never get the same
+	// key, and every rank computes the same key for the same atom.
 	auto ownership_key = [&](tagint t) -> unsigned long long
 	{
 		return csf_hash_ownership ? (unsigned long long)t * 0x9E3779B97F4A7C15ULL : (unsigned long long)t;
@@ -2109,6 +2160,7 @@ bool PairCHIMES::build_csf_neighlists()
 
 			unsigned long long key_j = ownership_key(tag[j]);
 
+			// Only neighbors "after" i: this is what makes i the first atom of every cluster it lists
 			if (key_j < key_i)
 				continue;
 
@@ -2127,6 +2179,9 @@ bool PairCHIMES::build_csf_neighlists()
 		int nf    = forward.size();
 		int nword = (nf + 63) / 64;	// 64-bit words per bitset row
 
+		// Two periodic images of one atom in the neighbor list have the same tag and therefore the
+		// same key; the ordering a < b < c cannot tell them apart. Detect this and give up (see the
+		// end of the function).
 		for (int a = 1; a < nf; a++)
 			if (forward[a].first == forward[a-1].first)    // same tag (the hash is one-to-one)
 				self_image = 1;
@@ -2151,6 +2206,8 @@ bool PairCHIMES::build_csf_neighlists()
 			double az = x[ja][2] - x[i][2];
 			double ra_sq = ax*ax + ay*ay + az*az;
 
+			// Is a itself within the 3-body (4-body) cutoff of i? The forward list was built with the
+			// larger of the two cutoffs.
 			in_3b[a] = ra_sq < cut_3b_sq;
 			in_4b[a] = ra_sq < cut_4b_sq;
 
@@ -2182,9 +2239,11 @@ bool PairCHIMES::build_csf_neighlists()
 		{
 			for (int b = a+1; b < nf; b++)
 			{
+				// Read bit b of row a: are a and b within the cutoff of each other?
 				bool edge_3b = (adj_3b[(size_t)a*nword + b/64] >> (b%64)) & 1ULL;
 				bool edge_4b = (adj_4b[(size_t)a*nword + b/64] >> (b%64)) & 1ULL;
 
+				// Triangle: all three pairs (i,a), (i,b), (a,b) within the padded 3-body cutoff
 				if (in_3b[a] && in_3b[b] && edge_3b)
 				{
 					tmp_3mer[0] = i;
@@ -2216,6 +2275,8 @@ bool PairCHIMES::build_csf_neighlists()
 						int c = w*64 + __builtin_ctzll(bits);
 						bits &= bits - 1;
 
+						// c is within the cutoff of a and of b (from the bitsets); it must also be within the cutoff
+						// of i
 						if (!in_4b[c])
 							continue;
 
@@ -2253,6 +2314,11 @@ bool PairCHIMES::build_csf_neighlists()
 	return true;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Pair registry
+// ---------------------------------------------------------------------------------------------
+// A pair that occurs in 100 clusters gets one index, one distance, one pair vector and one
+// entry in the basis cache. The registry is the map from (atom, atom) to that index.
 void PairCHIMES::build_csf_pair_registry()
 {
 	// Give every distinct atom pair of the 3- and 4-body neighbor lists an index, and record for each
@@ -2274,6 +2340,8 @@ void PairCHIMES::build_csf_pair_registry()
 	// The pairs are looked up in a flat open-addressing hash table (linear probing, power-of-two
 	// size, grown at half load) rather than a node-based map, which allocates per entry
 
+	// nall = owned plus ghost atoms; i*nall + j (i < j) is a unique non-negative key for a pair.
+	// The initial capacity is a power of two and at least 8 slots per atom.
 	long long nall     = atom->nlocal + atom->nghost;
 	size_t    capacity = 1024;
 
@@ -2288,6 +2356,8 @@ void PairCHIMES::build_csf_pair_registry()
 
 	auto table_slot = [&](long long key) -> size_t
 	{
+		// Fibonacci hash of the key, reduced to the table size with a bit mask (capacity is a power
+		// of two). On a collision, try the next slot (linear probing).
 		size_t h = (size_t)((unsigned long long)key * 0x9E3779B97F4A7C15ULL) & (capacity - 1);
 
 		while ((csf_registry_keys[h] >= 0) && (csf_registry_keys[h] != key))
@@ -2347,6 +2417,7 @@ void PairCHIMES::build_csf_pair_registry()
 				grow_table();
 		}
 
+		// Pack the pair index and the direction bit into one integer
 		return 2*idx + ((u < v) ? 0 : 1);
 	};
 
@@ -2380,6 +2451,9 @@ void PairCHIMES::build_csf_pair_registry()
 	chimes_calculator.csf_resize_cache(csf_pair_i.size());
 }
 
+// ---------------------------------------------------------------------------------------------
+// 1- and 2-body terms
+// ---------------------------------------------------------------------------------------------
 void PairCHIMES::compute_csf_2B()
 {
 	// 1- and 2-body forces, energy and virial. The pairs are those of the 2-body loop of compute():
@@ -2409,6 +2483,8 @@ void PairCHIMES::compute_csf_2B()
 
 	std::vector<double> stensor(6);
 	int    atmidxlst[6][2] = {{0,0},{0,0},{0,0},{0,0},{0,0},{0,0}};
+	// Work variables. stensor/atmidxlst are the arguments of ev_tally_mb; the *_sum variables
+	// collect energy and virial when no per-atom tally is requested.
 	double energy_1b_sum = 0.0;
 	double energy_sum    = 0.0;
 	double stress_sum[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
@@ -2532,6 +2608,7 @@ void PairCHIMES::compute_csf_2B()
 			if (jtyp < 0)
 				continue;
 
+			// p = ChIMES pair type of (i,j); it selects the cutoffs and the batch buffer
 			const int    p     = pair_type_i[jtyp];
 			const double outer = csf_2b_outer[p];
 			const double dx    = x[j][0] - xi;
@@ -2564,6 +2641,7 @@ void PairCHIMES::compute_csf_2B()
 				csf_2b_batch_dr   [(p*lanes + w)*CHDIM + 1] = dy;
 				csf_2b_batch_dr   [(p*lanes + w)*CHDIM + 2] = dz;
 
+				// Buffer full: evaluate these "lanes" pairs now
 				if (w + 1 == lanes)
 					sweep_batch(p);
 			}
@@ -2625,6 +2703,9 @@ void PairCHIMES::compute_csf_2B()
 	}
 }
 
+// ---------------------------------------------------------------------------------------------
+// 3-body term by pair-level reuse
+// ---------------------------------------------------------------------------------------------
 void PairCHIMES::build_csf_3B_order()
 {
 	// Cluster key and slot pair indices of every triangle for chimesFF::csf_compute_3B_reuse, in
@@ -2645,6 +2726,7 @@ void PairCHIMES::build_csf_3B_order()
 
 		csf_3b_keys.assign(ntriangles, 0);
 
+		// ">> 1" drops the direction bit and leaves the pair index
 		for (size_t s = 0; s < 3*(size_t)ntriangles; s++)
 			csf_3b_pairs[s] = csf_3mer_pair_idx[s] >> 1;
 
@@ -2769,6 +2851,10 @@ void PairCHIMES::compute_csf_3B_reuse()
 	}
 }
 
+// ---------------------------------------------------------------------------------------------
+// 3- or 4-body term by the tree sweep (fallback of the reuse kernels, and the path used on
+// steps with per-atom tallies)
+// ---------------------------------------------------------------------------------------------
 void PairCHIMES::compute_csf(int nbody)
 {
 	// 3- or 4-body forces, energy and virial from the pair cache. Each cluster returns its energy and
@@ -2803,6 +2889,7 @@ void PairCHIMES::compute_csf(int nbody)
 
 	// Forces and stress of each slot of one evaluated cluster from its dE/dr, then the tallies
 
+	// c = index of the cluster in the neighbor list; deriv[s] = dE/dr of slot s
 	auto apply_cluster = [&](int c, double energy, const double *deriv)
 	{
 		const int *atoms = clusters[c].data();
@@ -2914,10 +3001,12 @@ void PairCHIMES::compute_csf(int nbody)
 
 			csf_batches[key].push_back(c);
 
+			// A full batch of this cluster type: sweep it now
 			if (csf_batches[key].size() == lanes)
 				sweep_batch(key);
 		}
 
+		// Remaining partly filled batches, one per cluster type
 		for (int k = 0; k < nkeys; k++)
 			if (!csf_batches[k].empty())
 				sweep_batch(k);
@@ -2962,6 +3051,9 @@ void PairCHIMES::compute_csf(int nbody)
 	}
 }
 
+// ---------------------------------------------------------------------------------------------
+// 4-body term by hierarchical reuse
+// ---------------------------------------------------------------------------------------------
 void PairCHIMES::compute_csf_4B_reuse()
 {
 	// 4-body forces, energy and virial by hierarchical reuse (chimesFF::csf_compute_4B_reuse).
