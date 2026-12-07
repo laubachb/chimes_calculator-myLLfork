@@ -384,7 +384,13 @@ void           fastmb_compute_batch     ======   ===
 
                                         Same as fastmb_compute_cluster for up to fastmb_lanes (8) clusters of one type, swept together with SIMD instructions.
 
-string         fastmb_init_4B_reuse     No arguments. Builds the dense 4-body coefficient tensors used by hierarchical reuse. Returns an empty string, or why the 4-body term keeps the tree sweep.
+string         fastmb_init_4B_reuse     ======   ===
+                                        Type     Description
+                                        ======   ===
+                                        bool     Use the pair-level symmetry where the coefficient tensor has it
+                                        ======   ===
+
+                                        Builds the dense 4-body coefficient tensors used by hierarchical reuse and tests each for symmetry under exchange of the last two atoms. Returns an empty string, or why the 4-body term keeps the tree sweep.
 
 void           fastmb_compute_4B_reuse  ======   ===
                                         Type     Description
@@ -398,6 +404,42 @@ void           fastmb_compute_4B_reuse  ======   ===
                                         ======   ===
 
                                         Energy and per-pair distance derivatives of the active 4-body clusters of one type by hierarchical reuse across the clusters that share a pair or a triangle.
+
+string         fastmb_init_3B_reuse     No arguments. Builds the dense 3-body coefficient tensors used by pair-level reuse. Returns an empty string, or why the 3-body term keeps the tree sweep.
+
+void           fastmb_compute_3B_reuse  ======   ===
+                                        Type     Description
+                                        ======   ===
+                                        int      Number of triangles
+                                        int*     Cluster key of each triangle; triangles on the same ij pair with the same key must be consecutive
+                                        int*     Pair indices of their slots (ij ik jk)
+                                        double*  dE/dr per pair index (contents updated by function)
+                                        double   Energy (updated by function)
+                                        ======   ===
+
+                                        Energy and per-pair distance derivatives of the 3-body clusters by pair-level reuse: the coefficient tensor is contracted with the polynomials of the ij pair once for all triangles on that pair.
+
+void           fastmb_2B_range          ======   ===
+                                        Type     Description
+                                        ======   ===
+                                        int      ChIMES pair type index
+                                        double   Smallest distance evaluated in batches (updated by function)
+                                        double   Outer cutoff (updated by function)
+                                        ======   ===
+
+                                        Distance range of a pair type that fastmb_compute_2B_batch may evaluate. Pairs below the range (penalty region, or below the inner cutoff) must go to compute_2B.
+
+void           fastmb_compute_2B_batch  ======   ===
+                                        Type     Description
+                                        ======   ===
+                                        int      ChIMES pair type index
+                                        int      Number of pairs (at most fastmb_lanes)
+                                        double*  Pair distances, all inside the range given by fastmb_2B_range
+                                        double*  Energy of each pair (contents updated by function)
+                                        double*  dE/dr of each pair (contents updated by function)
+                                        ======   ===
+
+                                        2-body energy and distance derivative of up to fastmb_lanes (8) pairs of one pair type, evaluated together with SIMD instructions.
 
 ============== =======================  =================
 

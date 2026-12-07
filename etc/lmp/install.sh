@@ -16,7 +16,7 @@
 #   ./install.sh FINGERPRINT or TABULATION, currently only 1 or the other are possible.
 #   ./install.sh TABULATION_PROF builds with TABULATION and 4-body subgraph reuse (-DCHIMES_SUBGRAPH_REUSE).
 #   ./install.sh BOTH builds lmp_mpi_chimes_tabulation and lmp_mpi_chimes_tabulation_prof (with profiling).
-#   ./install.sh FASTMB enables the fast many-body evaluation (pair_style chimesFF fastmb). FASTMB can be
+#   ./install.sh FASTMB enables the fast evaluation of the 2-, 3- and 4-body terms (pair_style chimesFF fastmb). FASTMB can be
 #   given alone or together with one of the options above, in either order, e.g. ./install.sh TABULATION FASTMB
 
 echo ""

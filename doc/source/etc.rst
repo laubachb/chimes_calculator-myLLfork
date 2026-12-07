@@ -158,7 +158,13 @@ This pattern uses **hybrid ChIMES + MOMB** specifically to add **D2 dispersion c
 Fast many-body evaluation (fastmb)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Installing with ``./install.sh FASTMB`` (which adds ``-DFASTMB`` to the compiler flags; it can be combined with ``TABULATION`` or ``FINGERPRINT``) compiles in a faster evaluation of the 3- and 4-body ChIMES terms, selected at run time by the keyword ``fastmb``:
+Installing with ``./install.sh FASTMB`` (which adds ``-DFASTMB`` to the compiler flags) compiles in a faster evaluation of the 2-, 3- and 4-body ChIMES terms, selected at run time by the keyword ``fastmb``. ``FASTMB`` can be given alone or together with one of the other install options, in either order, for example ``./install.sh TABULATION FASTMB``, ``./install.sh TABULATION_PROF FASTMB`` or ``./install.sh FINGERPRINT FASTMB``. Without the keyword, an executable built with ``FASTMB`` runs the default code.
+
+.. code-block:: text
+
+    ./install.sh FASTMB
+
+In the LAMMPS input:
 
 .. code-block:: text
 
@@ -173,13 +179,46 @@ Installing with ``./install.sh FASTMB`` (which adds ``-DFASTMB`` to the compiler
 * sum factorization: the coefficients of each cluster type are stored as a compressed sparse fiber tree, and one sweep of the tree returns the cluster energy and every pair derivative, so partial products shared by terms are formed once;
 * SIMD batches: eight clusters of the same type pass through the tree together, one per lane of an AVX-512 register (double precision);
 * pair-level reuse for the 3-body term: the coefficient tensor is contracted with the polynomials of a pair once for all triangles on that pair, and each triangle then takes three small matrix-vector products;
-* hierarchical reuse for the 4-body term: the cluster list is walked as a prefix tree of pairs, triangles and tetrahedra, and the contractions common to the tetrahedra on one pair or one triangle are done once for cluster types whose last two atoms are the same element and 4 or more basis functions per pair, half of the pair-level table is contracted and the other half copied;
+* hierarchical reuse for the 4-body term: the cluster list is walked as a prefix tree of pairs, triangles and tetrahedra, and the contractions common to the tetrahedra on one pair or one triangle are done once;
+* pair-level symmetry for the 4-body term: for cluster types whose coefficient tensor is unchanged by exchanging the last two atoms (tested on the coefficients when the parameter file is read; this holds when the two atoms are the same element) and that have 4 or more basis functions per pair, half of the pair-level table is contracted and the other half copied;
 * SIMD batches for the 2-body term: eight pairs of one pair type share the Morse transformation, the Chebyshev recurrences and the cutoff function (pairs in the penalty region or below the inner cutoff are evaluated one at a time by the default code);
 * cluster lists built as the triangles and tetrahedra of the Vietoris-Rips complex with adjacency bitsets instead of nested distance loops (the default loops are used automatically, on every rank, when the box is smaller than twice the padded many-body cutoff);
 * a flat hash table for the pair bookkeeping, and cluster ownership by a hash of the atom tag rather than the tag itself, which balances the work across MPI ranks.
 
-Keywords after ``fastmb`` switch single changes off for testing: ``nosimd`` (one cluster at a time), ``norips`` (default cluster-list loops), ``orient tag`` (default ownership rule) ``nok4`` (4-body term by the tree sweep instead of hierarchical reuse), ``nok3`` (3-body term by the tree sweep instead of pair-level reuse), ``nok4sym`` (hierarchical reuse without the pair-level symmetry) and ``no2bsimd`` (2-body term one pair at a time). Setting the environment variable ``CHIMES_TIMING=1`` prints the time spent in each phase at exit, and ``CHIMES_MEMORY=1`` the memory held by the many-body data structures. ``fastmb`` is ignored, with a message, for tabulated 3-body parameters and in fingerprint runs. Without the ``FASTMB`` build option the keyword is an error.
+Keywords after ``fastmb`` switch single changes off for testing: ``nosimd`` (one cluster at a time), ``norips`` (default cluster-list loops), ``orient tag`` (default ownership rule), ``nok4`` (4-body term by the tree sweep instead of hierarchical reuse), ``nok3`` (3-body term by the tree sweep instead of pair-level reuse), ``nok4sym`` (hierarchical reuse without the pair-level symmetry) and ``no2bsimd`` (2-body term one pair at a time). Setting the environment variable ``CHIMES_TIMING=1`` prints the time spent in each phase at exit, and ``CHIMES_MEMORY=1`` the memory held by the many-body data structures. Without the ``FASTMB`` build option the keyword is an error.
+
+When ``fastmb`` starts it prints one line that lists the active kernels, for example:
+
+.. code-block:: text
+
+    chimesFF: fastmb many-body evaluation enabled; SIMD batches on, bitset cluster lists on, cluster ownership by hashed tag, 4-body by hierarchical reuse with pair-level symmetry, 3-body by pair-level reuse, 2-body in SIMD batches
+
+Cases in which ``fastmb`` or one of its kernels is not used:
+
+* ``fastmb`` evaluates the analytic polynomials. It is ignored, with a message, when the parameter file requests tabulated 3-body parameters or a tabulated or decomposed 4-body term (CPD-Poly, tabulated CPD, SVD 4|2 or SVD 3|3; see the ``TABULATION`` option), and in fingerprint runs. The run then uses the same code as without the keyword and gives the same output.
+* With a tabulated 2-body term only, ``fastmb`` is used for the 3- and 4-body terms and the 2-body term is read from its table.
+* The pair-level and hierarchical reuse kernels need 2 to 16 (3-body) and 2 to 8 (4-body) basis functions per pair. Outside these ranges the term is evaluated by the tree sweep, with a message.
+* On steps that need per-atom energies or per-atom virials (for example ``compute pe/atom`` or ``compute stress/atom``), the 3- and 4-body terms are evaluated by the tree sweep, because the reuse kernels return sums over clusters and not per-cluster values. Results are the same.
+* When the box is thinner than twice the padded many-body cutoff, the cluster lists are built by the default loops.
 
 For full speed compile with OpenMP SIMD and the target vector instruction set; the makefiles set ``-qopenmp-simd``, and the UT-TACC makefile also ``-xCORE-AVX512``. A neighbor skin of about 0.3 Angstrom is recommended: cluster lists are rebuilt cheaply, and a smaller skin keeps fewer inactive clusters in them.
 
-On one Stampede3 SPR node (112 MPI ranks) with a 0.3 Angstrom skin, ``fastmb`` reduced the time per MD step relative to the default code by 182x for Carbon-2.0 Large (12,800 atoms of liquid carbon), 87x for the reshock nitrogen model (13,824 atoms) and 13x for Carbon-2.0 Small (102,400 atoms); over all many-body parameter sets in ``serial_interface/tests/force_fields`` the gain is 3.5x to 182x. To check an installation, run ``etc/lmp/tests/test_suite-fastmb/roundoff_check.sh`` (see ``etc/lmp/tests/README``).
+Time per MD step on one node with two Intel Xeon Platinum 8480+ processors (112 MPI ranks, Intel ``icpx`` 2024.2.1, AVX-512, 0.3 Angstrom skin, median of three runs):
+
+==============================  =======  ==============  =====================================  ===================  ========
+Model                           Atoms    Default (ms)    ``fastmb nok4 nok3 no2bsimd`` (ms)     ``fastmb`` (ms)      Speedup
+==============================  =======  ==============  =====================================  ===================  ========
+Carbon-2.0 Large (2+3+4-body)   12,800   17,359          114                                    28.5                 610x
+Carbon-2.0 Small (2+3+4-body)   102,400  684             50.3                                   29.3                 23x
+Water (2+3-body)                49,152   3,061           515                                    389                  7.9x
+==============================  =======  ==============  =====================================  ===================  ========
+
+The fourth column is the evaluation without the three reuse and 2-body kernels (tree sweeps only). The speedup is the default time divided by the ``fastmb`` time. The gain grows with the number of 4-body coefficients and is smallest for models whose time is dominated by building the cluster lists.
+
+To check an installation, run the scripts in ``etc/lmp/tests/test_suite-fastmb`` (see ``etc/lmp/tests/README``):
+
+* ``roundoff_check.sh`` compares energy, virial and every force component between the default evaluation and each ``fastmb`` option for five cases: Carbon-2.0 Small, HN3 (two elements), Carbon-2.0 Large in a box with periodic self-images, water (no 4-body term) and a compressed carbon cell with pairs in the penalty region;
+* ``peratom_check.sh`` compares per-atom energies and per-atom virials;
+* ``tabulation_check.sh`` (needs ``./install.sh TABULATION FASTMB``) checks that ``fastmb`` is ignored for a 4-body CPD parameter file and that the output is then unchanged.
+
+All three print ``PASS`` or ``FAIL`` for each comparison; relative differences of 1e-15 to 1e-13 are expected.
