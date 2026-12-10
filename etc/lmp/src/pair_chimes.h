@@ -138,6 +138,7 @@ namespace LAMMPS_NS
 			void   compute_path_3B_reuse();           // 3-body forces, energy and virial by pair-level reuse
 			void   compute_path_2B();                 // 1- and 2-body forces, energy and virial, 2-body pairs in SIMD batches
 			void   compute_path(int nbody);           // 3- or 4-body forces, energy and virial from the pair cache
+			void   path_apply_pair_deriv(double *stress); // Forces from path_pair_deriv, once per registered pair; adds the virial to stress[0..5]
 			void   compute_path_4B_reuse();           // 4-body forces, energy and virial by hierarchical reuse
 #endif
             bool     fingerprint;

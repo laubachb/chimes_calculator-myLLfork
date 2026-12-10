@@ -631,7 +631,6 @@ void PairCHIMES::settings(int narg, char **arg)
 	// short for "nok3 nok4": it switches the reuse between clusters off for both many-body terms
 	// and leaves everything else (SIMD batches including the 2-body term, bitset cluster lists,
 	// pair registry, hashed ownership) on. The remaining arguments are handled as before.
-
 	//
 	// The pathchimes keywords are removed from the argument list here and the remaining arguments
 	// are passed to the unchanged parsing code below through narg and arg.
@@ -1631,7 +1630,6 @@ void PairCHIMES::compute(int eflag, int vflag)
 		////////////////////////////////////////
 
 		// Distance and cutoff-weighted polynomials of every registered pair, once per step
-
 		//
 		// get_dist returns the minimum-image distance and stores the pair vector, which is kept
 		// for the conversion of dE/dr to forces. path_fill_cache stores fcut*T_n and its
@@ -1957,6 +1955,18 @@ if (vflag_fdotr)
 //
 // which is what every "fscalar" loop below does (fscalar = (dE/dr) / r).
 // =============================================================================================
+// Virial of one pair: stress -= (dE/dr) d (x) d / r, with fscalar = (dE/dr) / r and the six
+// components in the order xx xy xz yy yz zz
+static inline void path_add_virial(double *stress, double fscalar, const double *dr)
+{
+	stress[0] -= fscalar * dr[0] * dr[0];	// xx tensor component
+	stress[1] -= fscalar * dr[0] * dr[1];	// xy tensor component
+	stress[2] -= fscalar * dr[0] * dr[2];	// xz tensor component
+	stress[3] -= fscalar * dr[1] * dr[1];	// yy tensor component
+	stress[4] -= fscalar * dr[1] * dr[2];	// yz tensor component
+	stress[5] -= fscalar * dr[2] * dr[2];	// zz tensor component
+}
+
 void PairCHIMES::report_path_instrumentation()
 {
 	// CHIMES_TIMING=1: seconds spent in each phase, maximum and mean over ranks.
@@ -2263,7 +2273,6 @@ bool PairCHIMES::build_path_neighlists()
 					continue;
 
 				// Fourth atoms: neighbors after b that are within the 4-body cutoff of both a and b
-
 				//
 				// One AND per 64 candidates gives the common neighbors of a and b. In the word that
 				// contains b, the bits up to and including b are masked off so that c > b. The set
@@ -2331,7 +2340,6 @@ void PairCHIMES::build_path_pair_registry()
 	// Give every distinct atom pair of the 3- and 4-body neighbor lists an index, and record for each
 	// cluster slot its pair index and whether the slot runs against the stored (i < j) direction.
 	// Called whenever the many-body neighbor lists are rebuilt.
-
 	//
 	// Stored value for a slot: 2*(pair index) + direction bit. The pair index addresses the pair
 	// cache and the arrays path_pair_i/j/r/dr. The direction bit is 1 if the slot's atoms
@@ -2540,12 +2548,8 @@ void PairCHIMES::compute_path_2B()
 
 			if (per_pair_tally)
 			{
-				stensor[0] = -fscalar * dr[0] * dr[0];	// xx tensor component
-				stensor[1] = -fscalar * dr[0] * dr[1];	// xy tensor component
-				stensor[2] = -fscalar * dr[0] * dr[2];	// xz tensor component
-				stensor[3] = -fscalar * dr[1] * dr[1];	// yy tensor component
-				stensor[4] = -fscalar * dr[1] * dr[2];	// yz tensor component
-				stensor[5] = -fscalar * dr[2] * dr[2];	// zz tensor component
+				std::fill(stensor.begin(), stensor.end(), 0.0);
+				path_add_virial(stensor.data(), fscalar, dr);
 
 				atmidxlst[0][0] = i;
 				atmidxlst[0][1] = j;
@@ -2557,14 +2561,7 @@ void PairCHIMES::compute_path_2B()
 				energy_sum += batch_energy[w];
 
 				if (need_stress)
-				{
-					stress_sum[0] -= fscalar * dr[0] * dr[0];
-					stress_sum[1] -= fscalar * dr[0] * dr[1];
-					stress_sum[2] -= fscalar * dr[0] * dr[2];
-					stress_sum[3] -= fscalar * dr[1] * dr[1];
-					stress_sum[4] -= fscalar * dr[1] * dr[2];
-					stress_sum[5] -= fscalar * dr[2] * dr[2];
-				}
+					path_add_virial(stress_sum, fscalar, dr);
 			}
 		}
 
@@ -2792,13 +2789,9 @@ void PairCHIMES::compute_path_3B_reuse()
 	// into forces and virial once per pair. Only global energy and virial tallies are made; see
 	// compute() for the per-atom case.
 
-	double **f = atom->f;
-
-	const int npairs_registered = path_pair_i.size();
-
 	// dE/dr of every registered pair, summed over all triangles that contain the pair
 
-	path_pair_deriv.assign(npairs_registered, 0.0);
+	path_pair_deriv.assign(path_pair_i.size(), 0.0);
 
 	double energy = 0.0;
 
@@ -2806,35 +2799,7 @@ void PairCHIMES::compute_path_3B_reuse()
 
 	double stress[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
 
-	// One force update per pair instead of one per pair per cluster. dr is the stored vector
-	// from path_pair_i to path_pair_j, so no direction bit is needed here. Pairs that
-	// received nothing (beyond the cutoffs) are skipped.
-
-	for (int p = 0; p < npairs_registered; p++)
-	{
-		double deriv = path_pair_deriv[p];
-
-		if (deriv == 0.0)
-			continue;
-
-		int     i       = path_pair_i[p];
-		int     j       = path_pair_j[p];
-		double *dr      = &path_pair_dr[CHDIM*p];
-		double  fscalar = deriv / path_pair_r[p];
-
-		for (int idx = 0; idx < CHDIM; idx++)
-		{
-			f[i][idx] += fscalar * dr[idx];
-			f[j][idx] -= fscalar * dr[idx];
-		}
-
-		stress[0] -= fscalar * dr[0] * dr[0];	// xx tensor component
-		stress[1] -= fscalar * dr[0] * dr[1];	// xy tensor component
-		stress[2] -= fscalar * dr[0] * dr[2];	// xz tensor component
-		stress[3] -= fscalar * dr[1] * dr[1];	// yy tensor component
-		stress[4] -= fscalar * dr[1] * dr[2];	// yz tensor component
-		stress[5] -= fscalar * dr[2] * dr[2];	// zz tensor component
-	}
+	path_apply_pair_deriv(stress);
 
 	// One tally call with the summed energy and virial. ev_tally_mb uses the atom list only for
 	// per-atom tallies, which are not requested on the steps that reach this function, so the
@@ -2859,6 +2824,42 @@ void PairCHIMES::compute_path_3B_reuse()
 }
 
 // ---------------------------------------------------------------------------------------------
+// Forces and virial from dE/dr accumulated per pair (used by both reuse kernels)
+// ---------------------------------------------------------------------------------------------
+void PairCHIMES::path_apply_pair_deriv(double *stress)
+{
+	// path_pair_deriv[p] holds dE/dr of registered pair p, summed over all clusters that contain
+	// the pair. One force update per pair instead of one per pair per cluster. dr is the stored
+	// vector from path_pair_i to path_pair_j, so no direction bit is needed here. Pairs that
+	// received nothing (beyond the cutoffs) are skipped. The virial is added to stress[0..5].
+
+	double **f = atom->f;
+
+	const int npairs_registered = path_pair_i.size();
+
+	for (int p = 0; p < npairs_registered; p++)
+	{
+		double deriv = path_pair_deriv[p];
+
+		if (deriv == 0.0)
+			continue;
+
+		int     i       = path_pair_i[p];
+		int     j       = path_pair_j[p];
+		double *dr      = &path_pair_dr[CHDIM*p];
+		double  fscalar = deriv / path_pair_r[p];
+
+		for (int idx = 0; idx < CHDIM; idx++)
+		{
+			f[i][idx] += fscalar * dr[idx];
+			f[j][idx] -= fscalar * dr[idx];
+		}
+
+		path_add_virial(stress, fscalar, dr);
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
 // 3- or 4-body term by the tree sweep (fallback of the reuse kernels, and the path used on
 // steps with per-atom tallies)
 // ---------------------------------------------------------------------------------------------
@@ -2868,11 +2869,8 @@ void PairCHIMES::compute_path(int nbody)
 	// dE/dr for every slot; the forces and stress of a slot follow from dE/dr and the pair vector,
 	// as in chimesFF::compute_3B/compute_4B.
 
-	static const int slot_atoms_3b[3][2] = {{0,1},{0,2},{1,2}};
-	static const int slot_atoms_4b[6][2] = {{0,1},{0,2},{0,3},{1,2},{1,3},{2,3}};
-
 	const int   npairs         = (nbody == 3) ? 3 : 6;
-	const int (*slot_atoms)[2] = (nbody == 3) ? slot_atoms_3b : slot_atoms_4b;
+	const int (*slot_atoms)[2] = (nbody == 3) ? chimes_path_slot_atoms_3b : chimes_path_slot_atoms_4b;
 
 	const std::vector<std::vector<int> > & clusters         = (nbody == 3) ? neighborlist_3mers : neighborlist_4mers;
 	const int                            * cluster_pair_idx = (nbody == 3) ? path_3mer_pair_idx.data() : path_4mer_pair_idx.data();
@@ -2921,12 +2919,7 @@ void PairCHIMES::compute_path(int nbody)
 				f[v][idx] -= sign * fscalar * dr[idx];
 			}
 
-			stress[0] -= fscalar * dr[0] * dr[0];	// xx tensor component
-			stress[1] -= fscalar * dr[0] * dr[1];	// xy tensor component
-			stress[2] -= fscalar * dr[0] * dr[2];	// xz tensor component
-			stress[3] -= fscalar * dr[1] * dr[1];	// yy tensor component
-			stress[4] -= fscalar * dr[1] * dr[2];	// yz tensor component
-			stress[5] -= fscalar * dr[2] * dr[2];	// zz tensor component
+			path_add_virial(stress, fscalar, dr);
 		}
 
 		if (per_cluster_tally)
@@ -3068,15 +3061,11 @@ void PairCHIMES::compute_path_4B_reuse()
 	// key stay contiguous; dE/dr is accumulated per pair and turned into forces and virial once per
 	// pair. Only global energy and virial tallies are made; see compute() for the per-atom case.
 
-	static const int slot_atoms_4b[6][2] = {{0,1},{0,2},{0,3},{1,2},{1,3},{2,3}};
+	int *type = atom->type;
 
-	double **f    = atom->f;
-	int     *type = atom->type;
+	const int nkeys = chimes_calculator.path_ncluster_keys(4);
 
-	const int npairs_registered = path_pair_i.size();
-	const int nkeys             = chimes_calculator.path_ncluster_keys(4);
-
-	path_pair_deriv.assign(npairs_registered, 0.0);
+	path_pair_deriv.assign(path_pair_i.size(), 0.0);
 
 	if (path_batches.size() < nkeys)
 		path_batches.resize(nkeys);
@@ -3141,35 +3130,7 @@ void PairCHIMES::compute_path_4B_reuse()
 
 	double stress[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
 
-	// One force update per pair instead of one per pair per cluster. dr is the stored vector
-	// from path_pair_i to path_pair_j, so no direction bit is needed here. Pairs that
-	// received nothing (beyond the cutoffs) are skipped.
-
-	for (int p = 0; p < npairs_registered; p++)
-	{
-		double deriv = path_pair_deriv[p];
-
-		if (deriv == 0.0)
-			continue;
-
-		int     i       = path_pair_i[p];
-		int     j       = path_pair_j[p];
-		double *dr      = &path_pair_dr[CHDIM*p];
-		double  fscalar = deriv / path_pair_r[p];
-
-		for (int idx = 0; idx < CHDIM; idx++)
-		{
-			f[i][idx] += fscalar * dr[idx];
-			f[j][idx] -= fscalar * dr[idx];
-		}
-
-		stress[0] -= fscalar * dr[0] * dr[0];	// xx tensor component
-		stress[1] -= fscalar * dr[0] * dr[1];	// xy tensor component
-		stress[2] -= fscalar * dr[0] * dr[2];	// xz tensor component
-		stress[3] -= fscalar * dr[1] * dr[1];	// yy tensor component
-		stress[4] -= fscalar * dr[1] * dr[2];	// yz tensor component
-		stress[5] -= fscalar * dr[2] * dr[2];	// zz tensor component
-	}
+	path_apply_pair_deriv(stress);
 
 	// One tally call with the summed energy and virial (atom list is a placeholder, as in
 	// compute_path_3B_reuse)
@@ -3181,8 +3142,8 @@ void PairCHIMES::compute_path_4B_reuse()
 
 		for (int s = 0; s < 6; s++)
 		{
-			atmidxlst[s][0] = atoms[slot_atoms_4b[s][0]];
-			atmidxlst[s][1] = atoms[slot_atoms_4b[s][1]];
+			atmidxlst[s][0] = atoms[chimes_path_slot_atoms_4b[s][0]];
+			atmidxlst[s][1] = atoms[chimes_path_slot_atoms_4b[s][1]];
 		}
 
 		std::vector<double> stensor(stress, stress + 6);

@@ -228,6 +228,25 @@ inline void chimes3BTmp::resize(int poly_order)
 // =============================================================================================
 // Storage for the PathChIMES evaluation (pair_style chimesFF pathchimes), see chimesFF::path_init.
 
+// The two atoms (positions in the cluster) of each slot: ij ik jk (3-body), ij ik il jk jl kl (4-body)
+
+const int chimes_path_slot_atoms_3b[3][2] = {{0,1},{0,2},{1,2}};
+const int chimes_path_slot_atoms_4b[6][2] = {{0,1},{0,2},{0,3},{1,2},{1,3},{2,3}};
+
+// What the tree-sweep entry points look up for one cluster key (see chimesFF::path_cluster_view)
+
+class chimesPathCache;
+
+struct chimesPathClusterView
+{
+    int                     npairs;           // 3 or 6
+    int                     clu_idx;          // Parameter-file cluster type, -1 if the type is excluded
+    int                     norder;           // Polynomials per pair (order + 1)
+    const chimesPathCache * cache;            // Pair cache of this body order
+    const vector<int>     * slot_variant;     // [slot] cutoff variant
+    const vector<int>     * mapped_pair_idx;  // [slot] parameter-file column (tree level); null if excluded
+};
+
 // A cutoff variant is a (pair type, inner cutoff, outer cutoff) combination used by some slot of some
 // 3- or 4-body cluster type. The Chebyshev polynomials depend on the cutoffs through the Morse
 // transformation, so a pair needs one cached polynomial vector per variant of its pair type.
@@ -924,6 +943,7 @@ private:
     vector<double>                 path_2b_x_diff;        // [pair type] half-width of the Morse variable range
 
     void path_init_2B();
+    chimesPathClusterView path_cluster_view(int nbody, int key);
     void path_init_variants(int nbody, chimesPathVariants & variants);
     template <int NA> void path_4B_reuse_run(int key, int nclusters, const int *atoms, const int *pair_idxs, double *pair_deriv, double & energy);
     void path_fill_cache_one(chimesPathCache & cache, const chimesPathVariants & variants, int pair_idx, int pair_typ, double dx);

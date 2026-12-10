@@ -6749,7 +6749,10 @@ namespace
     // ---------------------------------------------------------------------------------------------
     // Scalar sweep (one cluster at a time; used with the keyword "nosimd")
     // ---------------------------------------------------------------------------------------------
-    // A node receives from each child a short vector and returns a vector of the same kind:
+    // Sweep of the tree below one node at level K. X[m] and D[m] are the cached polynomials and
+    // derivatives of the pair in column m. A term is c * X_0 * X_1 * ... * X_{M-1}; its derivative
+    // with respect to the distance of level j is the same product with X_j replaced by D_j. A node
+    // receives from each child a short vector and returns a vector of the same kind:
     //
     //     entry 0      value of the subtree: sum over the terms below the node of
     //                  coeff * (basis values of this level and all deeper levels)
@@ -6757,24 +6760,15 @@ namespace
     //                  i.e. the derivative with respect to this level's pair distance
     //     entry 1+j    the derivative with respect to the pair distance of level K+j (j >= 1)
     //
-    // Derivatives with respect to levels above the node (closer to the root) are not carried: they
-    // are formed later, by the ancestor at that level, from entry 0. This is why a node at level K
-    // needs only M-K+1 multiplications instead of the M+1 a full product-rule evaluation would take.
-    // Sweep of the tree below one node at level K. On return out[0] holds the value of the subtree
-    // (the sum of its terms, each divided by the polynomials of levels 0..K-1) and out[1+j] its
-    // derivative with respect to the distance of level K+j. X[m] and D[m] are the cached
-    // polynomials and derivatives of the pair in column m.
-
+    // A parent multiplies all entries by its own X and forms its own derivative by multiplying the
+    // summed child values by its own D. Derivatives with respect to levels above the node (closer
+    // to the root) are not carried: they are formed later, by the ancestor at that level, from
+    // entry 0. This is why a node at level K needs only M-K+1 multiplications instead of the M+1 a
+    // full product-rule evaluation would take.
     //
     // The recursion over levels is written with templates (K = level, M = number of pairs) so
     // that the compiler unrolls it into nested loops with fixed-size local arrays. path_flag
     // selects the leaf or the inner-node overload at compile time (C++11 has no "if constexpr").
-    //
-    // Why this gives the derivatives: a term is c * X_0 * X_1 * ... * X_{M-1}. Its derivative
-    // with respect to the distance of level j is the same product with X_j replaced by D_j.
-    // Each node therefore returns M-K+1 numbers: the subtree value, and for each level j >= K the
-    // subtree value with X_j replaced by D_j. A parent multiplies all of them by its own X, and
-    // forms its own derivative by multiplying the summed child values by its own D.
 
     template <bool B> struct path_flag {};
 
@@ -6832,9 +6826,9 @@ namespace
         }
     };
 
-    // After the sum over the level-0 nodes, acc[0] is the cluster energy and acc[1+m] is dE/dr of
-    // the pair in parameter-file column m.
-    // Energy and derivatives of one cluster: sum the root subtrees
+    // Energy and derivatives of one cluster: sum the root subtrees. After the sum over the
+    // level-0 nodes, acc[0] is the cluster energy and acc[1+m] is dE/dr of the pair in
+    // parameter-file column m.
 
     template <int M>
     inline void path_sweep(const chimesCSFTree<M> & tree, const double *const *X, const double *const *D, double & energy, double *deriv_by_column)
@@ -6862,19 +6856,15 @@ namespace
     // ---------------------------------------------------------------------------------------------
     // "Lane" = one element of a SIMD register. With AVX-512 a register holds 8 doubles, so 8
     // clusters of the same type are evaluated by the same sequence of instructions, each in its own
-    // lane. This works because the clusters share the tree (same powers, same coefficients) and
-    // differ only in their basis values.
-    // Lane-batched sweep: W clusters of one type walk the tree together, one per vector lane.
-    // Xs and Ds hold the cached polynomials lane-minor, Xs[(column*norder + power)*W + lane].
-    // out holds, for each lane, the subtree value and its derivatives with respect to levels
-    // K..M-1, as out[(1+j)*W + lane]. Leaves are folded into their parent at level M-2.
-
+    // lane. The clusters share the tree (same powers, same coefficients) and differ only in their
+    // basis values, so the traversal has no lane-dependent branches.
     //
     // The arithmetic is the same as in path_node; every scalar there is an array of path_W
-    // doubles here and every operation is a loop over the lanes marked "omp simd". The tree
-    // (powers, children, coefficients) is the same for all lanes because all clusters in a batch
-    // have the same type, so the traversal has no lane-dependent branches. The lane-minor layout
-    // makes x[w], w = 0..W-1, contiguous, which is what the vector loads need.
+    // doubles here and every operation is a loop over the lanes marked "omp simd". Xs and Ds hold
+    // the cached polynomials lane-minor, Xs[(column*norder + power)*W + lane], which makes x[w],
+    // w = 0..W-1, contiguous, as the vector loads need. out holds, for each lane, the subtree value
+    // and its derivatives with respect to levels K..M-1, as out[(1+j)*W + lane]. Leaves are folded
+    // into their parent at level M-2.
 
     const int path_W = chimesFF::path_lanes;
 
@@ -7084,7 +7074,6 @@ string chimesFF::path_init_3B_reuse()
 
     path_3b_nbasis = 0;
     path_3b_dense.clear();
-
     //
     // Idea of the kernel: the 3-body energy of a triangle is
     //     E = sum_{a,b,c} C[a][b][c] X_ij[a] X_ik[b] X_jk[c],
@@ -7141,7 +7130,6 @@ string chimesFF::path_init_3B_reuse()
 
             // Entry [a][b][c] is stored at [chunk][a][lane], where b*stride + c = 8*chunk + lane, so
             // that one 8-wide piece of the pair matrices is contracted from consecutive memory
-
             //
             // powers[mapped_pair_idx[s]] is the power that this term gives to slot s (0 ij, 1 ik,
             // 2 jk). row_pos is the position of (b,c) in the padded matrix M. "+=" and not "=":
@@ -7278,7 +7266,6 @@ void chimesFF::path_3B_reuse_run(int ntriangles, const int *keys, const int *pai
                 {
                     // Contract the ij mode: M[b][c] = sum_a X_ij[a] C[a][b][c], Md with D_ij. Each
                     // 8-wide piece of M and Md is accumulated over a and stored once.
-
                     //
                     // The dense tensor was stored so that the nbasis values of index a for the
                     // 8-wide piece starting at position r of M are the 8*nbasis consecutive
@@ -7334,7 +7321,6 @@ void chimesFF::path_3B_reuse_run(int ntriangles, const int *keys, const int *pai
 
                 // u = M^T x_ik, t = M^T d_ik, ud = Md^T x_ik; then E = u.x_jk, dE/dr_jk = u.d_jk,
                 // dE/dr_ik = t.x_jk, dE/dr_ij = ud.x_jk
-
                 //
                 // xc and dc are x_jk and d_jk padded with zeros to the row length, so the padded
                 // columns of M add nothing.
@@ -7416,7 +7402,6 @@ void chimesFF::path_init_2B()
 {
     // Dense 2-body coefficients by Chebyshev index (compute_2B multiplies coefficient c by
     // Tn[pows[c]+1]) and the constants of the Morse variable of every pair type
-
     //
     // compute_2B loops over the coefficients of a pair type and looks up the polynomial of each
     // through chimes_2b_pows. Here the coefficients are stored by polynomial index n, with zeros
@@ -7612,7 +7597,6 @@ void chimesFF::path_init_variants(int nbody, chimesPathVariants & variants)
 {
     // For each ordered cluster of atom types (key), record the (pair type, inner cutoff, outer cutoff)
     // variant of every slot, as compute_3B/compute_4B look them up for a cluster of those types.
-
     //
     // Why variants are needed: the polynomials of a pair depend on the pair's distance, on its
     // pair type (through the Morse length) and on the inner and outer cutoff used to map the
@@ -7621,13 +7605,8 @@ void chimesFF::path_init_variants(int nbody, chimesPathVariants & variants)
     // variant; variants.get() returns the index of an existing variant or adds a new one.
     // Parameter files with one cutoff per pair type give one variant per pair type.
 
-    // The two atoms (positions in the cluster) of each slot
-
-    static const int slot_atoms_3b[3][2] = {{0,1},{0,2},{1,2}};
-    static const int slot_atoms_4b[6][2] = {{0,1},{0,2},{0,3},{1,2},{1,3},{2,3}};
-
     const int   npairs           = (nbody == 3) ? 3 : 6;
-    const int (*slot_atoms)[2]   = (nbody == 3) ? slot_atoms_3b : slot_atoms_4b;
+    const int (*slot_atoms)[2]   = (nbody == 3) ? chimes_path_slot_atoms_3b : chimes_path_slot_atoms_4b;
     const int   nkeys            = path_ncluster_keys(nbody);
 
     // slot_variant[key][slot] is filled below; by_pair_type is filled at the end of the function
@@ -7790,20 +7769,41 @@ int chimesFF::path_ncluster_keys(int nbody)
     return nkeys;
 }
 
+inline chimesPathClusterView chimesFF::path_cluster_view(int nbody, int key)
+{
+    // The tables of one cluster key that path_cluster_active and the two tree-sweep entry points
+    // need: cluster type, pair cache, and per slot the cutoff variant and the parameter-file column
+
+    const chimesPathVariants & variants = (nbody == 3) ? path_variants_3b : path_variants_4b;
+
+    chimesPathClusterView view;
+
+    view.npairs          = (nbody == 3) ? 3 : 6;
+    view.clu_idx         = (nbody == 3) ? atom_int_trip_map[key] : atom_int_quad_map[key];
+    view.norder          = variants.order + 1;
+    view.cache           = (nbody == 3) ? &path_cache_3b : &path_cache_4b;
+    view.slot_variant    = &variants.slot_variant[key];
+    view.mapped_pair_idx = nullptr;
+
+    if (view.clu_idx >= 0)
+        view.mapped_pair_idx = (nbody == 3) ? &pair_int_trip_map[key] : &pair_int_quad_map[key];
+
+    return view;
+}
+
 bool chimesFF::path_cluster_active(int nbody, int key, const int *pair_idxs)
 {
     // True if the cluster type is not excluded and every pair is inside the outer cutoff of the
     // variant its slot uses. The caller uses this to drop clusters before filling SIMD batches.
 
-    const int npairs  = (nbody == 3) ? 3 : 6;
-    int       clu_idx = (nbody == 3) ? atom_int_trip_map[key] : atom_int_quad_map[key];
+    const chimesPathClusterView view = path_cluster_view(nbody, key);
 
-    if (clu_idx < 0)
+    if (view.clu_idx < 0)
         return false;
 
-    const chimesPathCache    & cache        = (nbody == 3) ? path_cache_3b    : path_cache_4b;
-    const chimesPathVariants & variants     = (nbody == 3) ? path_variants_3b : path_variants_4b;
-    const vector<int>          & slot_variant = variants.slot_variant[key];
+    const int               npairs       = view.npairs;
+    const chimesPathCache & cache        = *view.cache;
+    const vector<int>     & slot_variant = *view.slot_variant;
 
     for (int s = 0; s < npairs; s++)
         if (cache.offset[(size_t)pair_idxs[s]*cache.nvariants + slot_variant[s]] < 0)
@@ -7820,21 +7820,20 @@ bool chimesFF::path_compute_cluster(int nbody, int key, const int *pair_idxs, do
     // Energy and distance derivatives of one cluster by one sweep of its coefficient tree, with the
     // polynomials read from the pair cache. The caller forms forces and stresses from deriv.
 
-    const int npairs  = (nbody == 3) ? 3 : 6;
-    int       clu_idx = (nbody == 3) ? atom_int_trip_map[key] : atom_int_quad_map[key];
+    const chimesPathClusterView view = path_cluster_view(nbody, key);
 
-    if (clu_idx < 0)    // Skipping an excluded interaction
+    if (view.clu_idx < 0)    // Skipping an excluded interaction
         return false;
 
-    const chimesPathCache    & cache           = (nbody == 3) ? path_cache_3b    : path_cache_4b;
-    const chimesPathVariants & variants        = (nbody == 3) ? path_variants_3b : path_variants_4b;
-    const vector<int>          & slot_variant    = variants.slot_variant[key];
-    const vector<int>          & mapped_pair_idx = (nbody == 3) ? pair_int_trip_map[key] : pair_int_quad_map[key];
-    const int                    norder          = variants.order + 1;
+    const int               npairs          = view.npairs;
+    const int               clu_idx         = view.clu_idx;
+    const int               norder          = view.norder;
+    const chimesPathCache & cache           = *view.cache;
+    const vector<int>     & slot_variant    = *view.slot_variant;
+    const vector<int>     & mapped_pair_idx = *view.mapped_pair_idx;
 
     // The tree levels follow the parameter-file column order; column m of this cluster type is slot
     // mapped_pair_idx[s] for the s with mapped_pair_idx[s] == m
-
     //
     // X[m] and D[m] point into the pair cache; nothing is copied.
 
@@ -7893,7 +7892,6 @@ string chimesFF::path_init_4B_reuse(bool use_symmetry)
     // Hold the 4-body coefficient tensor of every cluster type densely, in the face-first slot
     // order [ij ik jk | il jl kl], and allocate the scratch of the hierarchical kernel. Returns an
     // empty string on success, otherwise why the 4-body term keeps the tree sweep.
-
     //
     // Idea of the kernel: the 4-body energy of a tetrahedron (i,j,k,l) is
     //     E = sum_{a..f} C[a][b][c][d][e][f] X_ij[a] X_ik[b] X_jk[c] X_il[d] X_jl[e] X_kl[f].
@@ -8131,7 +8129,6 @@ void chimesFF::path_4B_reuse_run(int key, int nclusters, const int *atoms, const
         if (symmetric)
         {
             // T1[bc][de][f] = T1[de][bc][f]: contract the rows de >= bc, then copy them to de < bc
-
             //
             // T1 is addressed as [bc][de][f] with bc and de in 0..N2-1. For a given bc the
             // elements with de >= bc are the contiguous range [bc*N3 + bc*NA, (bc+1)*N3), so the
@@ -8374,7 +8371,6 @@ void chimesFF::path_4B_reuse_run(int key, int nclusters, const int *atoms, const
         if (symmetric)
         {
             // dense[a][bc][de][f] = dense[a][de][bc][f]: fold the adjoint onto the rows de >= bc
-
             //
             // Because dense is the same at (bc,de) and (de,bc), the sum over all (bc,de) equals
             // the sum over de >= bc of dense times (W2[bc,de] + W2[de,bc]) for de > bc, and
@@ -8480,14 +8476,14 @@ void chimesFF::path_compute_batch(int nbody, int key, const int *pair_idxs, int 
     // sweep of the coefficient tree. All clusters must be active (see path_cluster_active). Lanes
     // beyond nclusters repeat the last cluster and their results are discarded.
 
-    const int npairs  = (nbody == 3) ? 3 : 6;
-    int       clu_idx = (nbody == 3) ? atom_int_trip_map[key] : atom_int_quad_map[key];
+    const chimesPathClusterView view = path_cluster_view(nbody, key);
 
-    const chimesPathCache    & cache           = (nbody == 3) ? path_cache_3b    : path_cache_4b;
-    const chimesPathVariants & variants        = (nbody == 3) ? path_variants_3b : path_variants_4b;
-    const vector<int>          & slot_variant    = variants.slot_variant[key];
-    const vector<int>          & mapped_pair_idx = (nbody == 3) ? pair_int_trip_map[key] : pair_int_quad_map[key];
-    const int                    norder          = variants.order + 1;
+    const int               npairs          = view.npairs;
+    const int               clu_idx         = view.clu_idx;
+    const int               norder          = view.norder;
+    const chimesPathCache & cache           = *view.cache;
+    const vector<int>     & slot_variant    = *view.slot_variant;
+    const vector<int>     & mapped_pair_idx = *view.mapped_pair_idx;
 
     // Gather the cached polynomials into the lanes: Xs[(column*norder + power)*lanes + lane]
 
@@ -8495,7 +8491,6 @@ void chimesFF::path_compute_batch(int nbody, int key, const int *pair_idxs, int 
     // only the first npairs*norder*path_lanes entries are used
     alignas(64) double Xs[6*(path_max_order+1)*path_lanes];
     alignas(64) double Ds[6*(path_max_order+1)*path_lanes];
-
     //
     // The cache stores one pair's polynomials contiguously (power-major). The lane sweep needs
     // the same polynomial of all lanes contiguously, so the values are copied (transposed) here.
