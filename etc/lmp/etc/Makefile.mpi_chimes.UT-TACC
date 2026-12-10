@@ -7,7 +7,7 @@ SHELL = /bin/sh
 # specify flags and libraries needed for your compiler
 
 CC         = mpiicpc
-# Stampede3 SKX, ICX and SPR nodes all support AVX-512; the csf SIMD batches need it for full speed
+# Stampede3 SKX, ICX and SPR nodes all support AVX-512; the pathchimes SIMD batches need it for full speed
 CCFLAGS =	-O3 -std=c++11 -qopenmp-simd -xCORE-AVX512 -qopt-zmm-usage=high
 SHFLAGS =	-fPIC
 DEPFLAGS =	-M

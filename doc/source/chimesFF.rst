@@ -309,11 +309,11 @@ vector<double> interpolateTricubic      Note: This function only used if compile
                                         ==========================   ===
 
                                         Returns the energy value for 3 atoms i, j, k at a particular distance r_ij, r_ik, r_jk and sets the force vector for each atom i, j, k.
-string         csf_init                 Note: This function and the other ``csf_`` functions are only compiled with the ``CSF`` option, for the compressed sparse fiber (CSF) evaluation used by ``pair_style chimesFF csf``
+string         path_init                 Note: This function and the other ``path_`` functions are only compiled with the ``PATHCHIMES`` option, for the PathChIMES evaluation used by ``pair_style chimesFF pathchimes``
 
-                                        No arguments. Builds the cutoff-variant tables and the coefficient tree of every 3- and 4-body cluster type. Returns an empty string, or the reason the parameter file cannot use csf.
+                                        No arguments. Builds the cutoff-variant tables and the coefficient tree of every 3- and 4-body cluster type. Returns an empty string, or the reason the parameter file cannot use pathchimes.
 
-void           csf_resize_cache         =======  ===
+void           path_resize_cache         =======  ===
                                         Type     Description
                                         =======  ===
                                         int      Number of registered atom pairs
@@ -321,17 +321,17 @@ void           csf_resize_cache         =======  ===
 
                                         Allocates the per-pair cache of cutoff-weighted Chebyshev polynomials and derivatives.
 
-void           csf_fill_cache           =======  ===
+void           path_fill_cache           =======  ===
                                         Type     Description
                                         =======  ===
                                         int      Pair index
-                                        int      ChIMES pair type index (see csf_pair_type)
+                                        int      ChIMES pair type index (see path_pair_type)
                                         double   Pair distance
                                         =======  ===
 
                                         Stores the polynomials and derivatives of one pair for every cutoff variant of its pair type.
 
-int            csf_pair_type            =======  ===
+int            path_pair_type            =======  ===
                                         Type     Description
                                         =======  ===
                                         int      Type index of the first atom
@@ -340,16 +340,16 @@ int            csf_pair_type            =======  ===
 
                                         Returns the ChIMES pair type index.
 
-int            csf_cluster_key          =======  ===
+int            path_cluster_key          =======  ===
                                         Type     Description
                                         =======  ===
                                         int      Number of atoms in the cluster (3 or 4)
                                         int*     Type indices of the atoms in slot order
                                         =======  ===
 
-                                        Returns the integer that identifies the ordered cluster type (csf_ncluster_keys gives the number of possible keys).
+                                        Returns the integer that identifies the ordered cluster type (path_ncluster_keys gives the number of possible keys).
 
-bool           csf_cluster_active       =======  ===
+bool           path_cluster_active       =======  ===
                                         Type     Description
                                         =======  ===
                                         int      Number of atoms in the cluster (3 or 4)
@@ -359,7 +359,7 @@ bool           csf_cluster_active       =======  ===
 
                                         True if the cluster type is included in the parameter file and every slot pair is inside its outer cutoff.
 
-bool           csf_compute_cluster      =======  ===
+bool           path_compute_cluster      =======  ===
                                         Type     Description
                                         =======  ===
                                         int      Number of atoms in the cluster (3 or 4)
@@ -371,20 +371,20 @@ bool           csf_compute_cluster      =======  ===
 
                                         Energy and distance derivatives of one cluster by one sweep of its coefficient tree; returns false for an inactive cluster. Forces follow from dE/dr and the pair vectors.
 
-void           csf_compute_batch        =======  ===
+void           path_compute_batch        =======  ===
                                         Type     Description
                                         =======  ===
                                         int      Number of atoms in the cluster (3 or 4)
                                         int      Cluster key
-                                        int*     Pair indices of up to csf_lanes active clusters, cluster by cluster
+                                        int*     Pair indices of up to path_lanes active clusters, cluster by cluster
                                         int      Number of clusters
                                         double*  Energy of each cluster (contents updated by function)
                                         double*  dE/dr of each slot of each cluster (contents updated by function)
                                         =======  ===
 
-                                        Same as csf_compute_cluster for up to csf_lanes (8) clusters of one type, swept together with SIMD instructions.
+                                        Same as path_compute_cluster for up to path_lanes (8) clusters of one type, swept together with SIMD instructions.
 
-string         csf_init_4B_reuse        =======  ===
+string         path_init_4B_reuse        =======  ===
                                         Type     Description
                                         =======  ===
                                         bool     Use the pair-level symmetry where the coefficient tensor has it
@@ -392,7 +392,7 @@ string         csf_init_4B_reuse        =======  ===
 
                                         Builds the dense 4-body coefficient tensors used by hierarchical reuse and tests each for symmetry under exchange of the last two atoms. Returns an empty string, or why the 4-body term keeps the tree sweep.
 
-void           csf_compute_4B_reuse     =======  ===
+void           path_compute_4B_reuse     =======  ===
                                         Type     Description
                                         =======  ===
                                         int      Cluster key
@@ -405,9 +405,9 @@ void           csf_compute_4B_reuse     =======  ===
 
                                         Energy and per-pair distance derivatives of the active 4-body clusters of one type by hierarchical reuse across the clusters that share a pair or a triangle.
 
-string         csf_init_3B_reuse        No arguments. Builds the dense 3-body coefficient tensors used by pair-level reuse. Returns an empty string, or why the 3-body term keeps the tree sweep.
+string         path_init_3B_reuse        No arguments. Builds the dense 3-body coefficient tensors used by pair-level reuse. Returns an empty string, or why the 3-body term keeps the tree sweep.
 
-void           csf_compute_3B_reuse     =======  ===
+void           path_compute_3B_reuse     =======  ===
                                         Type     Description
                                         =======  ===
                                         int      Number of triangles
@@ -419,7 +419,7 @@ void           csf_compute_3B_reuse     =======  ===
 
                                         Energy and per-pair distance derivatives of the 3-body clusters by pair-level reuse: the coefficient tensor is contracted with the polynomials of the ij pair once for all triangles on that pair.
 
-void           csf_2B_range             =======  ===
+void           path_2B_range             =======  ===
                                         Type     Description
                                         =======  ===
                                         int      ChIMES pair type index
@@ -427,19 +427,19 @@ void           csf_2B_range             =======  ===
                                         double   Outer cutoff (updated by function)
                                         =======  ===
 
-                                        Distance range of a pair type that csf_compute_2B_batch may evaluate. Pairs below the range (penalty region, or below the inner cutoff) must go to compute_2B.
+                                        Distance range of a pair type that path_compute_2B_batch may evaluate. Pairs below the range (penalty region, or below the inner cutoff) must go to compute_2B.
 
-void           csf_compute_2B_batch     =======  ===
+void           path_compute_2B_batch     =======  ===
                                         Type     Description
                                         =======  ===
                                         int      ChIMES pair type index
-                                        int      Number of pairs (at most csf_lanes)
-                                        double*  Pair distances, all inside the range given by csf_2B_range
+                                        int      Number of pairs (at most path_lanes)
+                                        double*  Pair distances, all inside the range given by path_2B_range
                                         double*  Energy of each pair (contents updated by function)
                                         double*  dE/dr of each pair (contents updated by function)
                                         =======  ===
 
-                                        2-body energy and distance derivative of up to csf_lanes (8) pairs of one pair type, evaluated together with SIMD instructions.
+                                        2-body energy and distance derivative of up to path_lanes (8) pairs of one pair type, evaluated together with SIMD instructions.
 
 ============== =======================  =================
 

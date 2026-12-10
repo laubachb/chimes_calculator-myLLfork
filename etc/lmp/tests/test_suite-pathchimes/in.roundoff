@@ -1,9 +1,8 @@
 ########################################
-# Single point with per-atom energies and per-atom virials, with the default many-body evaluation or
-# with csf. Used by peratom_check.sh; variables: style, data, param_file, rep, tag
-#
-# Per-atom tallies take a separate route through csf: the 2-body batches tally pair by pair, and
-# the 3-body term is evaluated by the tree sweep instead of pair-level reuse on such steps.
+# Single-point energy, forces and virial with the default many-body evaluation or with pathchimes.
+# Used by roundoff_check.sh; variables: style, data, param_file, rep, tag and, optionally, scale
+# (a factor applied to the cell and the coordinates; values below 1 compress the system so that some
+# pairs enter the penalty region or fall below the inner cutoff)
 ########################################
 
 units           real                          # Required for CHIMES pair style
@@ -18,14 +17,14 @@ neigh_modify    delay 0 every 1 check yes     # Required for CHIMES pair style
 read_data       ${data}
 replicate       ${rep} ${rep} ${rep}
 
+variable        scale index 1.0
+change_box      all x scale ${scale} y scale ${scale} z scale ${scale} remap
+
 pair_style      ${style}
 pair_coeff      * * ${param_file}
 
-compute         e all pe/atom
-compute         s all stress/atom NULL
-
 thermo_style    custom step atoms pe press pxx pyy pzz pxy pxz pyz
 thermo_modify   format float %24.16g
-dump            d all custom 1 peratom_${tag}.dump id type fx fy fz c_e c_s[1] c_s[2] c_s[3] c_s[4] c_s[5] c_s[6]
+dump            d all custom 1 forces_${tag}.dump id type fx fy fz
 dump_modify     d sort id format float %24.16g
 run             0

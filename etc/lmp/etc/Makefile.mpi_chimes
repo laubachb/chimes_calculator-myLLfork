@@ -7,7 +7,7 @@ SHELL = /bin/sh
 # specify flags and libraries needed for your compiler
 
 CC         = mpiicpc
-# -qopenmp-simd lets the csf SIMD batches vectorize; add the target ISA (e.g. -xCORE-AVX512) for full speed
+# -qopenmp-simd lets the pathchimes SIMD batches vectorize; add the target ISA (e.g. -xCORE-AVX512) for full speed
 CCFLAGS =	-O3 -std=c++11 -restrict -qopenmp-simd
 SHFLAGS =	-fPIC
 DEPFLAGS =	-M

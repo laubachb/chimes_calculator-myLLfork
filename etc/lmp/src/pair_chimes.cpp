@@ -42,7 +42,7 @@
 #include <sstream>
 #include <string>
 #include <fstream>
-#ifdef CHIMES_CSF
+#ifdef CHIMES_PATH
 #include <algorithm>
 #include <utility>
 #endif
@@ -544,23 +544,23 @@ PairCHIMES::PairCHIMES(LAMMPS *lmp) : Pair(lmp)
 	
 	chimes_calculator.init(me);  
     for_fitting = false;
-#ifdef CHIMES_CSF
-    // Defaults of the csf evaluation. use_csf is set by the keyword "csf" in settings();
+#ifdef CHIMES_PATH
+    // Defaults of the pathchimes evaluation. use_path is set by the keyword "pathchimes" in settings();
     // every kernel is on by default and can be switched off by its keyword (see settings()).
     // The timers accumulate wall time per phase and are printed by the destructor if the
     // environment variable CHIMES_TIMING is set to a positive number.
-    use_csf  = false;
-    csf_simd = true;
-    csf_rips = true;
-    csf_hash_ownership = true;
-    csf_4b_reuse = true;
-    csf_2b_simd = true;
-    csf_3b_reuse = true;
-    csf_4b_symmetry = true;
-    csf_warned_self_image = false;
-    csf_timing = getenv("CHIMES_TIMING") && (atoi(getenv("CHIMES_TIMING")) > 0);
-    csf_time_neighlist = csf_time_registry = csf_time_cache = 0.0;
-    csf_time_2b = csf_time_3b = csf_time_4b = 0.0;
+    use_path  = false;
+    path_simd = true;
+    path_rips = true;
+    path_hash_ownership = true;
+    path_4b_reuse = true;
+    path_2b_simd = true;
+    path_3b_reuse = true;
+    path_4b_symmetry = true;
+    path_warned_self_image = false;
+    path_timing = getenv("CHIMES_TIMING") && (atoi(getenv("CHIMES_TIMING")) > 0);
+    path_time_neighlist = path_time_registry = path_time_cache = 0.0;
+    path_time_2b = path_time_3b = path_time_4b = 0.0;
 #endif
 #ifdef FINGERPRINT
     fingerprint = false;
@@ -602,9 +602,9 @@ PairCHIMES::PairCHIMES(LAMMPS *lmp) : Pair(lmp)
 
 PairCHIMES::~PairCHIMES()
 {
-#ifdef CHIMES_CSF
+#ifdef CHIMES_PATH
 	// Prints only if CHIMES_TIMING or CHIMES_MEMORY is set; done here so that it covers the whole run
-	report_csf_instrumentation();
+	report_path_instrumentation();
 #endif
 	if (allocated) 
 	{   	    
@@ -618,8 +618,8 @@ PairCHIMES::~PairCHIMES()
 
 void PairCHIMES::settings(int narg, char **arg)
 {
-#ifdef CHIMES_CSF
-	// The keyword csf, anywhere in the argument list, selects the compressed sparse fiber (CSF) evaluation.
+#ifdef CHIMES_PATH
+	// The keyword pathchimes, anywhere in the argument list, selects the PathChIMES evaluation.
 	// For testing, nosimd evaluates clusters one at a time instead of in SIMD batches, norips
 	// builds the cluster lists with the nested loops of build_mb_neighlists, orient tag assigns
 	// each cluster to its lowest-tag atom (the default rule) instead of to its atom with the lowest
@@ -627,31 +627,38 @@ void PairCHIMES::settings(int narg, char **arg)
 	// hierarchical reuse across clusters, and no2bsimd evaluates the 2-body term one pair at a
 	// time with compute_2B instead of in SIMD batches, and nok4sym makes the hierarchical 4-body
 	// kernel contract the full (i,j)-level table instead of half of it, and nok3 evaluates the
-	// 3-body term by the SIMD tree sweep instead of by pair-level reuse across triangles. The
-	// remaining arguments are handled as before.
+	// 3-body term by the SIMD tree sweep instead of by pair-level reuse across triangles. nok is
+	// short for "nok3 nok4": it switches the reuse between clusters off for both many-body terms
+	// and leaves everything else (SIMD batches including the 2-body term, bitset cluster lists,
+	// pair registry, hashed ownership) on. The remaining arguments are handled as before.
 
 	//
-	// The csf keywords are removed from the argument list here and the remaining arguments
+	// The pathchimes keywords are removed from the argument list here and the remaining arguments
 	// are passed to the unchanged parsing code below through narg and arg.
 
 	std::vector<char *> other_args;
 
 	for (int a = 0; a < narg; a++)
 	{
-		if (utils::strmatch(arg[a], "^csf$"))
-			use_csf = true;
+		if (utils::strmatch(arg[a], "^pathchimes$"))
+			use_path = true;
 		else if (utils::strmatch(arg[a], "^nosimd$"))
-			csf_simd = false;
+			path_simd = false;
 		else if (utils::strmatch(arg[a], "^norips$"))
-			csf_rips = false;
+			path_rips = false;
+		else if (utils::strmatch(arg[a], "^nok$"))	// nok = nok3 nok4: both many-body terms by the tree sweep
+		{
+			path_3b_reuse = false;
+			path_4b_reuse = false;
+		}
 		else if (utils::strmatch(arg[a], "^nok4$"))
-			csf_4b_reuse = false;
+			path_4b_reuse = false;
 		else if (utils::strmatch(arg[a], "^no2bsimd$"))
-			csf_2b_simd = false;
+			path_2b_simd = false;
 		else if (utils::strmatch(arg[a], "^nok3$"))
-			csf_3b_reuse = false;
+			path_3b_reuse = false;
 		else if (utils::strmatch(arg[a], "^nok4sym$"))
-			csf_4b_symmetry = false;
+			path_4b_symmetry = false;
 		else if (utils::strmatch(arg[a], "^orient$"))
 		{
 			if (a + 1 >= narg)
@@ -660,9 +667,9 @@ void PairCHIMES::settings(int narg, char **arg)
 			std::string rule = arg[++a];
 
 			if (rule == "tag")
-				csf_hash_ownership = false;
+				path_hash_ownership = false;
 			else if (rule == "hash")
-				csf_hash_ownership = true;
+				path_hash_ownership = true;
 			else
 				error -> all(FLERR,"Illegal pair_style chimesFF command: orient expects tag or hash");
 		}
@@ -673,10 +680,10 @@ void PairCHIMES::settings(int narg, char **arg)
 	narg = other_args.size();
 	arg  = other_args.data();
 #else
-	// Built without -DCHIMES_CSF: stop with a clear message instead of an unknown-argument error
+	// Built without -DCHIMES_PATH: stop with a clear message instead of an unknown-argument error
 	for (int a = 0; a < narg; a++)
-		if (utils::strmatch(arg[a], "^csf$"))
-			error -> all(FLERR,"pair_style chimesFF csf requires LAMMPS to be installed with ./install.sh CSF");
+		if (utils::strmatch(arg[a], "^pathchimes$"))
+			error -> all(FLERR,"pair_style chimesFF pathchimes requires LAMMPS to be installed with ./install.sh PATHCHIMES");
 #endif
 
 	if (narg > 3) 
@@ -796,123 +803,123 @@ void PairCHIMES::coeff(int narg, char **arg)
 	maxcut_4b = chimes_calculator.max_cutoff_4B();
 	// if (maxcut_4b==0.0 && fingerprint){maxcut_4b=maxcut_3b;}
 
-#ifdef CHIMES_CSF
-	// csf evaluates the analytic 3- and 4-body polynomials. It therefore does not apply when the
+#ifdef CHIMES_PATH
+	// pathchimes evaluates the analytic 3- and 4-body polynomials. It therefore does not apply when the
 	// parameter file replaces one of those terms by a table or a tensor decomposition (3-body tables;
 	// 4-body CPD, direct or tabulated; 4-body SVD 4|2 or 3|3): those evaluators are approximations of
-	// the polynomial with their own data, and running csf instead would silently change the model
+	// the polynomial with their own data, and running pathchimes instead would silently change the model
 	// the user asked for. It also does not apply to fingerprint runs, which need the per-cluster
 	// distances. In each case the keyword is ignored with a message and the default path is used.
 #ifdef TABULATION
-	if (use_csf && chimes_calculator.tabulate_3B)
+	if (use_path && chimes_calculator.tabulate_3B)
 	{
 		if (comm->me == 0)
-			std::cout << "chimesFF: csf ignored for tabulated 3-body parameters" << std::endl;
-		use_csf = false;
+			std::cout << "chimesFF: pathchimes ignored for tabulated 3-body parameters" << std::endl;
+		use_path = false;
 	}
-	if (use_csf && (chimes_calculator.tabulate_4B_cp_direct || chimes_calculator.tabulate_4B_cp
+	if (use_path && (chimes_calculator.tabulate_4B_cp_direct || chimes_calculator.tabulate_4B_cp
 	                || chimes_calculator.tabulate_4B_svd4x2    || chimes_calculator.tabulate_4B_svd3x3))
 	{
 		if (comm->me == 0)
-			std::cout << "chimesFF: csf ignored for a tabulated or decomposed (CPD/SVD) 4-body term" << std::endl;
-		use_csf = false;
+			std::cout << "chimesFF: pathchimes ignored for a tabulated or decomposed (CPD/SVD) 4-body term" << std::endl;
+		use_path = false;
 	}
 #endif
 #ifdef FINGERPRINT
-	if (use_csf && fingerprint)
+	if (use_path && fingerprint)
 	{
 		if (comm->me == 0)
-			std::cout << "chimesFF: csf ignored when fingerprinting" << std::endl;
-		use_csf = false;
+			std::cout << "chimesFF: pathchimes ignored when fingerprinting" << std::endl;
+		use_path = false;
 	}
 #endif
-	if (use_csf)
+	if (use_path)
 	{
 		// Coefficient trees, cutoff variants and 2-body tables. A non-empty return value means
-		// the parameter file cannot be evaluated by csf at all, which is an error.
+		// the parameter file cannot be evaluated by pathchimes at all, which is an error.
 
-		std::string why = chimes_calculator.csf_init();
+		std::string why = chimes_calculator.path_init();
 
 		if (!why.empty())
-			error -> all(FLERR, "pair_style chimesFF csf: " + why);
+			error -> all(FLERR, "pair_style chimesFF pathchimes: " + why);
 
 		// The reuse kernels are optional refinements. If one cannot be set up for this parameter
 		// file (reason returned as text), that term is evaluated by the tree sweep instead and
 		// the run continues.
 
-		if (csf_4b_reuse && (chimes_calculator.poly_orders[2] > 0))
+		if (path_4b_reuse && (chimes_calculator.poly_orders[2] > 0))
 		{
-			std::string why_4b = chimes_calculator.csf_init_4B_reuse(csf_4b_symmetry);
+			std::string why_4b = chimes_calculator.path_init_4B_reuse(path_4b_symmetry);
 
 			if (!why_4b.empty())
 			{
 				if (comm->me == 0)
-					std::cout << "chimesFF: csf 4-body term by the tree sweep (" << why_4b << ")" << std::endl;
-				csf_4b_reuse = false;
+					std::cout << "chimesFF: pathchimes 4-body term by the tree sweep (" << why_4b << ")" << std::endl;
+				path_4b_reuse = false;
 			}
 		}
 		else
-			csf_4b_reuse = false;
+			path_4b_reuse = false;
 
-		if (csf_3b_reuse && (chimes_calculator.poly_orders[1] > 0))
+		if (path_3b_reuse && (chimes_calculator.poly_orders[1] > 0))
 		{
-			std::string why_3b = chimes_calculator.csf_init_3B_reuse();
+			std::string why_3b = chimes_calculator.path_init_3B_reuse();
 
 			if (!why_3b.empty())
 			{
 				if (comm->me == 0)
-					std::cout << "chimesFF: csf 3-body term by the tree sweep (" << why_3b << ")" << std::endl;
-				csf_3b_reuse = false;
+					std::cout << "chimesFF: pathchimes 3-body term by the tree sweep (" << why_3b << ")" << std::endl;
+				path_3b_reuse = false;
 			}
 		}
 		else
-			csf_3b_reuse = false;
+			path_3b_reuse = false;
 
 #ifdef TABULATION
 		// A tabulated 2-body term is evaluated by compute_2B from its table, not from the polynomial
 		if (chimes_calculator.tabulate_2B)
-			csf_2b_simd = false;
+			path_2b_simd = false;
 #endif
-		if (csf_2b_simd)
+		if (path_2b_simd)
 		{
 			// Pair type of every pair of atom types and the distance range of each pair type that is batched
 
 			const int natmtyps = chimes_calculator.natmtyps;
-			const int lanes    = chimesFF::csf_lanes;
+			const int lanes    = chimesFF::path_lanes;
 			int       npairtyps = 0;
 
-			csf_2b_pair_type.resize(natmtyps*natmtyps);
+			path_2b_pair_type.resize(natmtyps*natmtyps);
 
 			for (int a = 0; a < natmtyps*natmtyps; a++)
 			{
-				csf_2b_pair_type[a] = chimes_calculator.csf_pair_type(a/natmtyps, a%natmtyps);
-				npairtyps = std::max(npairtyps, csf_2b_pair_type[a] + 1);
+				path_2b_pair_type[a] = chimes_calculator.path_pair_type(a/natmtyps, a%natmtyps);
+				npairtyps = std::max(npairtyps, path_2b_pair_type[a] + 1);
 			}
 
-			csf_2b_batch_min.resize(npairtyps);
-			csf_2b_outer    .resize(npairtyps);
+			path_2b_batch_min.resize(npairtyps);
+			path_2b_outer    .resize(npairtyps);
 
 			for (int p = 0; p < npairtyps; p++)
-				chimes_calculator.csf_2B_range(p, csf_2b_batch_min[p], csf_2b_outer[p]);
+				chimes_calculator.path_2B_range(p, path_2b_batch_min[p], path_2b_outer[p]);
 
 			// One batch buffer per pair type, each with room for "lanes" pairs: atom indices,
 			// distance and distance vector of each waiting pair
 
-			csf_2b_batch_count.assign(npairtyps, 0);
-			csf_2b_batch_atoms.resize(npairtyps*lanes*2);
-			csf_2b_batch_r    .resize(npairtyps*lanes);
-			csf_2b_batch_dr   .resize(npairtyps*lanes*CHDIM);
+			path_2b_batch_count.assign(npairtyps, 0);
+			path_2b_batch_atoms.resize(npairtyps*lanes*2);
+			path_2b_batch_r    .resize(npairtyps*lanes);
+			path_2b_batch_dr   .resize(npairtyps*lanes*CHDIM);
 		}
 
 		// One line that states which kernels are active; the test scripts read it
 
 		if (comm->me == 0)
-			std::cout << "chimesFF: csf evaluation enabled; SIMD batches " << (csf_simd ? "on" : "off")
-			          << ", bitset cluster lists " << (csf_rips ? "on" : "off")
-			          << ", cluster ownership by " << (csf_hash_ownership ? "hashed tag" : "tag")
-			          << ", 4-body by " << (csf_4b_reuse ? (csf_4b_symmetry ? "hierarchical reuse with pair-level symmetry" : "hierarchical reuse") : "tree sweep")
-			          << ", 3-body by " << (csf_3b_reuse ? "pair-level reuse" : "tree sweep")
-			          << ", 2-body " << (csf_2b_simd ? "in SIMD batches" : "pair by pair") << std::endl;
+			std::cout << "chimesFF: pathchimes evaluation enabled; SIMD batches " << (path_simd ? "on" : "off")
+			          << ", bitset cluster lists " << (path_rips ? "on" : "off")
+			          << ", cluster ownership by " << (path_hash_ownership ? "hashed tag" : "tag")
+			          << ", 4-body by " << (path_4b_reuse ? (path_4b_symmetry ? "hierarchical reuse with pair-level symmetry" : "hierarchical reuse") : "tree sweep")
+			          << ", 3-body by " << (path_3b_reuse ? "pair-level reuse" : "tree sweep")
+			          << ", 2-body " << (path_2b_simd ? "in SIMD batches" : "pair by pair") << std::endl;
 	}
 #endif
 }
@@ -1436,33 +1443,33 @@ void PairCHIMES::compute(int eflag, int vflag)
 		if (chimes_calculator.rank == 0)
 			std::cout << "Updating chimesFF neighbor lists..." << std::endl;
 			
-#ifdef CHIMES_CSF
+#ifdef CHIMES_PATH
 		double time_0 = MPI_Wtime();
 
-		// With csf (and without "norips") the cluster lists are built by the bitset
+		// With pathchimes (and without "norips") the cluster lists are built by the bitset
 		// enumeration. It returns false if it cannot be used for this box, and the default
-		// build_mb_neighlists then runs instead. Without csf the condition is false and the
+		// build_mb_neighlists then runs instead. Without pathchimes the condition is false and the
 		// default function runs as before.
 
-		if (!(use_csf && csf_rips && build_csf_neighlists()))
+		if (!(use_path && path_rips && build_path_neighlists()))
 #endif
 		build_mb_neighlists();		
-#ifdef CHIMES_CSF
+#ifdef CHIMES_PATH
 		double time_1 = MPI_Wtime();
 
 		// The lists are new: index their pairs again (the pair cache is addressed by these
 		// indices) and, for the 3-body reuse kernel, put the triangles in the order it needs
 
-		if (use_csf)
+		if (use_path)
 		{
-			build_csf_pair_registry();
+			build_path_pair_registry();
 
-			if (csf_3b_reuse)
-				build_csf_3B_order();
+			if (path_3b_reuse)
+				build_path_3B_order();
 		}
 
-		csf_time_neighlist += time_1 - time_0;
-		csf_time_registry  += MPI_Wtime() - time_1;
+		path_time_neighlist += time_1 - time_0;
+		path_time_registry  += MPI_Wtime() - time_1;
 #endif
 		if (chimes_calculator.rank == 0)
 		{
@@ -1482,14 +1489,14 @@ void PairCHIMES::compute(int eflag, int vflag)
 	////////////////////////////////////////
 	// Compute 1- and 2-body interactions
 	////////////////////////////////////////
-#ifdef CHIMES_CSF
+#ifdef CHIMES_PATH
 	double time_2b = MPI_Wtime();
 
 	// The batched function replaces the whole 1- and 2-body loop below. The "else" makes the
 	// loop that follows the alternative, so the default code is not duplicated.
 
-	if (use_csf && csf_2b_simd)
-		compute_csf_2B();
+	if (use_path && path_2b_simd)
+		compute_path_2B();
 	else
 #endif
 	for (ii = 0; ii < inum; ii++)		// Loop over the atoms owned by the current process
@@ -1604,8 +1611,8 @@ void PairCHIMES::compute(int eflag, int vflag)
 	}
 	#endif
 
-#ifdef CHIMES_CSF
-	csf_time_2b += MPI_Wtime() - time_2b;
+#ifdef CHIMES_PATH
+	path_time_2b += MPI_Wtime() - time_2b;
 #endif
 
     // Document badness for configuration: current timestep, current rank, worst badness seen by rank
@@ -1616,8 +1623,8 @@ void PairCHIMES::compute(int eflag, int vflag)
 
 
 	// if (chimes_calculator.poly_orders[1] > 0 || tmp_FP)
-#ifdef CHIMES_CSF
-	if (use_csf && chimes_calculator.poly_orders[1] > 0)
+#ifdef CHIMES_PATH
+	if (use_path && chimes_calculator.poly_orders[1] > 0)
 	{
 		////////////////////////////////////////
 		// Compute 3- and 4-body interactions through the pair cache
@@ -1627,20 +1634,20 @@ void PairCHIMES::compute(int eflag, int vflag)
 
 		//
 		// get_dist returns the minimum-image distance and stores the pair vector, which is kept
-		// for the conversion of dE/dr to forces. csf_fill_cache stores fcut*T_n and its
+		// for the conversion of dE/dr to forces. path_fill_cache stores fcut*T_n and its
 		// derivative for every cutoff variant of the pair's type. After this loop no 3- or 4-body
 		// kernel computes a distance or a polynomial.
 
 		double time_cache = MPI_Wtime();
 
-		for (int p = 0; p < csf_pair_i.size(); p++)
+		for (int p = 0; p < path_pair_i.size(); p++)
 		{
-			i = csf_pair_i[p];
-			j = csf_pair_j[p];
+			i = path_pair_i[p];
+			j = path_pair_j[p];
 
-			csf_pair_r[p] = get_dist(i, j, &csf_pair_dr[CHDIM*p]);
+			path_pair_r[p] = get_dist(i, j, &path_pair_dr[CHDIM*p]);
 
-			chimes_calculator.csf_fill_cache(p, chimes_calculator.csf_pair_type(chimes_type[type[i]-1], chimes_type[type[j]-1]), csf_pair_r[p]);
+			chimes_calculator.path_fill_cache(p, chimes_calculator.path_pair_type(chimes_type[type[i]-1], chimes_type[type[j]-1]), path_pair_r[p]);
 		}
 
 		double time_3b = MPI_Wtime();
@@ -1648,10 +1655,10 @@ void PairCHIMES::compute(int eflag, int vflag)
 		// Per-atom energy or virial tallies need per-cluster values, which the reuse kernels do not
 		// produce; those steps use the tree sweep
 
-		if (csf_3b_reuse && !(evflag && (eflag_atom || vflag_atom)))
-			compute_csf_3B_reuse();
+		if (path_3b_reuse && !(evflag && (eflag_atom || vflag_atom)))
+			compute_path_3B_reuse();
 		else
-			compute_csf(3);
+			compute_path(3);
 
 		double time_4b = MPI_Wtime();
 
@@ -1660,21 +1667,21 @@ void PairCHIMES::compute(int eflag, int vflag)
 			// Per-atom energy or virial tallies need per-cluster values, which the hierarchical
 			// kernel does not produce; those steps use the tree sweep
 
-			if (csf_4b_reuse && !(evflag && (eflag_atom || vflag_atom)))
-				compute_csf_4B_reuse();
+			if (path_4b_reuse && !(evflag && (eflag_atom || vflag_atom)))
+				compute_path_4B_reuse();
 			else
-				compute_csf(4);
+				compute_path(4);
 		}
 
-		csf_time_cache += time_3b - time_cache;
-		csf_time_3b    += time_4b - time_3b;
-		csf_time_4b    += MPI_Wtime() - time_4b;
+		path_time_cache += time_3b - time_cache;
+		path_time_3b    += time_4b - time_3b;
+		path_time_4b    += MPI_Wtime() - time_4b;
 	}
 	else
 #endif
 	if (chimes_calculator.poly_orders[1] > 0)
 	{
-#ifdef CHIMES_CSF
+#ifdef CHIMES_PATH
 		double time_3b = MPI_Wtime();
 #endif
 		////////////////////////////////////////
@@ -1746,8 +1753,8 @@ void PairCHIMES::compute(int eflag, int vflag)
 
 			CHIMES_PROF_FINE_LAP(PROF_3B_FORCE_TALLY);
 		}		
-#ifdef CHIMES_CSF
-		csf_time_3b += MPI_Wtime() - time_3b;
+#ifdef CHIMES_PATH
+		path_time_3b += MPI_Wtime() - time_3b;
 #endif
 	}
 
@@ -1763,11 +1770,11 @@ void PairCHIMES::compute(int eflag, int vflag)
 	#endif
 
     // if (chimes_calculator.poly_orders[2] > 0 || tmp_FP)
-#ifdef CHIMES_CSF
+#ifdef CHIMES_PATH
 	double time_4b = MPI_Wtime();
 
 	// The next line guards the default 4-body block that follows it
-	if (!use_csf)    // Otherwise already done with the 3-body term above
+	if (!use_path)    // Otherwise already done with the 3-body term above
 #endif
 	if (chimes_calculator.poly_orders[2] > 0)
 
@@ -1878,8 +1885,8 @@ void PairCHIMES::compute(int eflag, int vflag)
 			CHIMES_PROF_FINE_LAP(PROF_4B_FORCE_TALLY);
             
 		}
-#ifdef CHIMES_CSF
-		csf_time_4b += MPI_Wtime() - time_4b;
+#ifdef CHIMES_PATH
+		path_time_4b += MPI_Wtime() - time_4b;
 #endif
 	}
 
@@ -1909,34 +1916,34 @@ if (vflag_fdotr)
 	return;
 }
 
-#ifdef CHIMES_CSF
+#ifdef CHIMES_PATH
 
 // =============================================================================================
-// Compressed sparse fiber (CSF) evaluation: the LAMMPS side
+// PathChIMES evaluation: the LAMMPS side
 // =============================================================================================
-// The functions from here to the closing #endif are used only with "pair_style chimesFF csf".
-// The numerical kernels are in chimesFF (chimesFF/src/chimesFF.cpp, section "Compressed sparse
-// fiber (CSF) evaluation"); the functions here prepare their input from the LAMMPS data
+// The functions from here to the closing #endif are used only with "pair_style chimesFF pathchimes".
+// The numerical kernels are in chimesFF (chimesFF/src/chimesFF.cpp, section "PathChIMES
+// evaluation"); the functions here prepare their input from the LAMMPS data
 // structures and turn their output into forces, energy and virial.
 //
-// What happens in one call of compute() with csf:
+// What happens in one call of compute() with pathchimes:
 //
 //   only when LAMMPS has rebuilt its neighbor list (neighbor->ago == 0):
-//     build_csf_neighlists()       lists of triplets and quadruplets (neighborlist_3mers/4mers)
-//     build_csf_pair_registry()    one index per distinct atom pair that occurs in those lists
-//     build_csf_3B_order()         triangles in the order the 3-body reuse kernel needs
+//     build_path_neighlists()       lists of triplets and quadruplets (neighborlist_3mers/4mers)
+//     build_path_pair_registry()    one index per distinct atom pair that occurs in those lists
+//     build_path_3B_order()         triangles in the order the 3-body reuse kernel needs
 //   every step:
-//     compute_csf_2B()             1- and 2-body terms
+//     compute_path_2B()             1- and 2-body terms
 //     [loop in compute()]          distance, pair vector and basis cache of every registered pair
-//     compute_csf_3B_reuse()       3-body term           (or compute_csf(3): tree sweep)
-//     compute_csf_4B_reuse()       4-body term           (or compute_csf(4): tree sweep)
+//     compute_path_3B_reuse()       3-body term           (or compute_path(3): tree sweep)
+//     compute_path_4B_reuse()       4-body term           (or compute_path(4): tree sweep)
 //
 // Data that connects these steps:
 //
-//   pair index       position of a pair in csf_pair_i/j/r/dr and in the basis cache of chimesFF
-//   csf_3mer_pair_idx, csf_4mer_pair_idx
+//   pair index       position of a pair in path_pair_i/j/r/dr and in the basis cache of chimesFF
+//   path_3mer_pair_idx, path_4mer_pair_idx
 //                    for every cluster and slot: 2*(pair index) + direction bit
-//   csf_pair_deriv   dE/dr per pair index, summed over clusters by the reuse kernels
+//   path_pair_deriv   dE/dr per pair index, summed over clusters by the reuse kernels
 //
 // Parallel runs: a cluster is evaluated by exactly one MPI rank, the rank that owns the atom
 // with the smallest ownership key among its atoms. Forces on ghost atoms are sent back to their
@@ -1950,17 +1957,17 @@ if (vflag_fdotr)
 //
 // which is what every "fscalar" loop below does (fscalar = (dE/dr) / r).
 // =============================================================================================
-void PairCHIMES::report_csf_instrumentation()
+void PairCHIMES::report_path_instrumentation()
 {
 	// CHIMES_TIMING=1: seconds spent in each phase, maximum and mean over ranks.
 	// CHIMES_MEMORY=1: bytes held by the many-body data structures on each rank and the process
 	// high-water mark (VmHWM from /proc/self/status). Both are benchmark instrumentation.
 
-	if (csf_timing)
+	if (path_timing)
 	{
 		// Timers of this rank; reduced to the maximum and the sum over ranks and printed by rank 0.
 		// A large difference between maximum and mean indicates uneven work between ranks.
-		double local[6] = {csf_time_neighlist, csf_time_registry, csf_time_cache, csf_time_2b, csf_time_3b, csf_time_4b};
+		double local[6] = {path_time_neighlist, path_time_registry, path_time_cache, path_time_2b, path_time_3b, path_time_4b};
 		double maxima[6], sums[6];
 
 		MPI_Allreduce(local, maxima, 6, MPI_DOUBLE, MPI_MAX, world);
@@ -1975,7 +1982,7 @@ void PairCHIMES::report_csf_instrumentation()
 		}
 	}
 
-	if (use_csf && getenv("CHIMES_MEMORY") && (atoi(getenv("CHIMES_MEMORY")) > 0))
+	if (use_path && getenv("CHIMES_MEMORY") && (atoi(getenv("CHIMES_MEMORY")) > 0))
 	{
 		// Bytes of a vector of vectors: the outer array plus the heap block of every inner vector
 		auto list_bytes = [](const std::vector<std::vector<int> > & lists) -> double
@@ -1990,27 +1997,27 @@ void PairCHIMES::report_csf_instrumentation()
 
 		size_t cache_bytes, tree_bytes;
 
-		chimes_calculator.csf_memory(cache_bytes, tree_bytes);
+		chimes_calculator.path_memory(cache_bytes, tree_bytes);
 
 		double batch_bytes = 0.0;
 
-		for (int k = 0; k < csf_batches.size(); k++)
-			batch_bytes += csf_batches[k].capacity() * sizeof(int);
+		for (int k = 0; k < path_batches.size(); k++)
+			batch_bytes += path_batches[k].capacity() * sizeof(int);
 
 		// Order: 3-body list, 4-body list, slot pair indices, pair registry, basis cache, batch lists
 		// (plus 4-body reuse storage, added below), coefficient trees, process high-water mark
 		double local[8] = {
 			list_bytes(neighborlist_3mers),
 			list_bytes(neighborlist_4mers),
-			(double)(csf_3mer_pair_idx.capacity() + csf_4mer_pair_idx.capacity()) * sizeof(int),
-			(double)(csf_registry_keys.capacity() * sizeof(long long) + csf_registry_vals.capacity() * sizeof(int)
-			         + (csf_pair_i.capacity() + csf_pair_j.capacity()) * sizeof(int)
-			         + (csf_pair_r.capacity() + csf_pair_dr.capacity()) * sizeof(double)),
+			(double)(path_3mer_pair_idx.capacity() + path_4mer_pair_idx.capacity()) * sizeof(int),
+			(double)(path_registry_keys.capacity() * sizeof(long long) + path_registry_vals.capacity() * sizeof(int)
+			         + (path_pair_i.capacity() + path_pair_j.capacity()) * sizeof(int)
+			         + (path_pair_r.capacity() + path_pair_dr.capacity()) * sizeof(double)),
 			(double)cache_bytes, batch_bytes, (double)tree_bytes, 0.0 };
 
-		if (csf_4b_reuse)
-			local[5] += (double)chimes_calculator.csf_4B_reuse_bytes()
-			          + (double)(csf_pair_deriv.capacity() * sizeof(double) + (csf_4b_atoms.capacity() + csf_4b_pair_idxs.capacity()) * sizeof(int));
+		if (path_4b_reuse)
+			local[5] += (double)chimes_calculator.path_4B_reuse_bytes()
+			          + (double)(path_pair_deriv.capacity() * sizeof(double) + (path_4b_atoms.capacity() + path_4b_pair_idxs.capacity()) * sizeof(int));
 
 		// VmHWM = peak resident set size of the process in kB, as reported by the Linux kernel
 		if (FILE *fp = fopen("/proc/self/status", "r"))
@@ -2030,7 +2037,7 @@ void PairCHIMES::report_csf_instrumentation()
 		MPI_Allreduce(local, minima, 8, MPI_DOUBLE, MPI_MIN, world);
 		MPI_Allreduce(local, sums,   8, MPI_DOUBLE, MPI_SUM, world);
 
-		long long counts[3] = {(long long)neighborlist_3mers.size(), (long long)neighborlist_4mers.size(), (long long)csf_pair_i.size()};
+		long long counts[3] = {(long long)neighborlist_3mers.size(), (long long)neighborlist_4mers.size(), (long long)path_pair_i.size()};
 		long long count_sums[3], count_maxima[3];
 
 		MPI_Allreduce(counts, count_sums,   3, MPI_LONG_LONG, MPI_SUM, world);
@@ -2048,13 +2055,13 @@ void PairCHIMES::report_csf_instrumentation()
 		}
 	}
 
-	if (csf_timing && use_csf && csf_3b_reuse)
+	if (path_timing && use_path && path_3b_reuse)
 	{
 		// Reuse counts of the 3-body kernel, summed over ranks
 
 		long long local[2], sums[2];
 
-		chimes_calculator.csf_3B_reuse_counts(local);
+		chimes_calculator.path_3B_reuse_counts(local);
 
 		MPI_Allreduce(local, sums, 2, MPI_LONG_LONG, MPI_SUM, world);
 
@@ -2062,13 +2069,13 @@ void PairCHIMES::report_csf_instrumentation()
 			printf("CHIMES_K3 pair matrices %lld  triangles %lld\n", sums[0], sums[1]);
 	}
 
-	if (csf_timing && use_csf && csf_4b_reuse)
+	if (path_timing && use_path && path_4b_reuse)
 	{
 		// Reuse counts of the hierarchical 4-body kernel, summed over ranks
 
 		long long local[3], sums[3];
 
-		chimes_calculator.csf_4B_reuse_counts(local);
+		chimes_calculator.path_4B_reuse_counts(local);
 
 		MPI_Allreduce(local, sums, 3, MPI_LONG_LONG, MPI_SUM, world);
 
@@ -2080,7 +2087,7 @@ void PairCHIMES::report_csf_instrumentation()
 // ---------------------------------------------------------------------------------------------
 // Cluster lists
 // ---------------------------------------------------------------------------------------------
-bool PairCHIMES::build_csf_neighlists()
+bool PairCHIMES::build_path_neighlists()
 {
 	// ChIMES clusters are the sets of atoms in which every pair lies within the (padded) many-body
 	// cutoff: the triangles and tetrahedra of the Vietoris-Rips complex of the atoms. For each local
@@ -2125,7 +2132,7 @@ bool PairCHIMES::build_csf_neighlists()
 	// key, and every rank computes the same key for the same atom.
 	auto ownership_key = [&](tagint t) -> unsigned long long
 	{
-		return csf_hash_ownership ? (unsigned long long)t * 0x9E3779B97F4A7C15ULL : (unsigned long long)t;
+		return path_hash_ownership ? (unsigned long long)t * 0x9E3779B97F4A7C15ULL : (unsigned long long)t;
 	};
 
 	std::vector<std::pair<unsigned long long, int> > forward;    // (ownership key, local index) of the forward neighbors of i, sorted by key
@@ -2303,10 +2310,10 @@ bool PairCHIMES::build_csf_neighlists()
 		neighborlist_3mers.clear();
 		neighborlist_4mers.clear();
 
-		if ((comm->me == 0) && !csf_warned_self_image)
-			std::cout << "chimesFF: csf cluster lists fall back to the default loops (box smaller than twice the padded many-body cutoff)" << std::endl;
+		if ((comm->me == 0) && !path_warned_self_image)
+			std::cout << "chimesFF: pathchimes cluster lists fall back to the default loops (box smaller than twice the padded many-body cutoff)" << std::endl;
 
-		csf_warned_self_image = true;
+		path_warned_self_image = true;
 
 		return false;
 	}
@@ -2319,7 +2326,7 @@ bool PairCHIMES::build_csf_neighlists()
 // ---------------------------------------------------------------------------------------------
 // A pair that occurs in 100 clusters gets one index, one distance, one pair vector and one
 // entry in the basis cache. The registry is the map from (atom, atom) to that index.
-void PairCHIMES::build_csf_pair_registry()
+void PairCHIMES::build_path_pair_registry()
 {
 	// Give every distinct atom pair of the 3- and 4-body neighbor lists an index, and record for each
 	// cluster slot its pair index and whether the slot runs against the stored (i < j) direction.
@@ -2327,15 +2334,15 @@ void PairCHIMES::build_csf_pair_registry()
 
 	//
 	// Stored value for a slot: 2*(pair index) + direction bit. The pair index addresses the pair
-	// cache and the arrays csf_pair_i/j/r/dr. The direction bit is 1 if the slot's atoms
+	// cache and the arrays path_pair_i/j/r/dr. The direction bit is 1 if the slot's atoms
 	// (u,v) are stored as (v,u); the tree-sweep path uses it for the sign of the force. The
 	// reuse kernels use only the pair index (">> 1") because they convert dE/dr to forces per
 	// stored pair.
 
-	csf_pair_i.clear();
-	csf_pair_j.clear();
-	csf_3mer_pair_idx.resize(3*neighborlist_3mers.size());
-	csf_4mer_pair_idx.resize(6*neighborlist_4mers.size());
+	path_pair_i.clear();
+	path_pair_j.clear();
+	path_3mer_pair_idx.resize(3*neighborlist_3mers.size());
+	path_4mer_pair_idx.resize(6*neighborlist_4mers.size());
 
 	// The pairs are looked up in a flat open-addressing hash table (linear probing, power-of-two
 	// size, grown at half load) rather than a node-based map, which allocates per entry
@@ -2348,8 +2355,8 @@ void PairCHIMES::build_csf_pair_registry()
 	while (capacity < 8 * (size_t)nall)
 		capacity <<= 1;
 
-	csf_registry_keys.assign(capacity, -1);
-	csf_registry_vals.resize(capacity);
+	path_registry_keys.assign(capacity, -1);
+	path_registry_vals.resize(capacity);
 
 	// Position of a key in the table: its own slot if present, otherwise the first empty slot
 	// of its probe sequence. Empty slots hold -1; keys are non-negative.
@@ -2360,7 +2367,7 @@ void PairCHIMES::build_csf_pair_registry()
 		// of two). On a collision, try the next slot (linear probing).
 		size_t h = (size_t)((unsigned long long)key * 0x9E3779B97F4A7C15ULL) & (capacity - 1);
 
-		while ((csf_registry_keys[h] >= 0) && (csf_registry_keys[h] != key))
+		while ((path_registry_keys[h] >= 0) && (path_registry_keys[h] != key))
 			h = (h + 1) & (capacity - 1);
 
 		return h;
@@ -2370,13 +2377,13 @@ void PairCHIMES::build_csf_pair_registry()
 
 	auto grow_table = [&]()
 	{
-		std::vector<long long> old_keys(csf_registry_keys);
-		std::vector<int>       old_vals(csf_registry_vals);
+		std::vector<long long> old_keys(path_registry_keys);
+		std::vector<int>       old_vals(path_registry_vals);
 
 		capacity <<= 1;
 
-		csf_registry_keys.assign(capacity, -1);
-		csf_registry_vals.resize(capacity);
+		path_registry_keys.assign(capacity, -1);
+		path_registry_vals.resize(capacity);
 
 		for (size_t t = 0; t < old_keys.size(); t++)
 		{
@@ -2385,8 +2392,8 @@ void PairCHIMES::build_csf_pair_registry()
 
 			size_t h = table_slot(old_keys[t]);
 
-			csf_registry_keys[h] = old_keys[t];
-			csf_registry_vals[h] = old_vals[t];
+			path_registry_keys[h] = old_keys[t];
+			path_registry_vals[h] = old_vals[t];
 		}
 	};
 
@@ -2402,18 +2409,18 @@ void PairCHIMES::build_csf_pair_registry()
 		size_t    h   = table_slot(key);
 		int       idx;
 
-		if (csf_registry_keys[h] == key)
-			idx = csf_registry_vals[h];
+		if (path_registry_keys[h] == key)
+			idx = path_registry_vals[h];
 		else
 		{
-			idx = csf_pair_i.size();
+			idx = path_pair_i.size();
 
-			csf_registry_keys[h] = key;
-			csf_registry_vals[h] = idx;
-			csf_pair_i.push_back(i);
-			csf_pair_j.push_back(j);
+			path_registry_keys[h] = key;
+			path_registry_vals[h] = idx;
+			path_pair_i.push_back(i);
+			path_pair_j.push_back(j);
 
-			if (2 * csf_pair_i.size() > capacity)
+			if (2 * path_pair_i.size() > capacity)
 				grow_table();
 		}
 
@@ -2425,44 +2432,44 @@ void PairCHIMES::build_csf_pair_registry()
 	{
 		const std::vector<int> & atoms = neighborlist_3mers[c];
 
-		csf_3mer_pair_idx[3*c+0] = register_pair(atoms[0], atoms[1]);	// ij
-		csf_3mer_pair_idx[3*c+1] = register_pair(atoms[0], atoms[2]);	// ik
-		csf_3mer_pair_idx[3*c+2] = register_pair(atoms[1], atoms[2]);	// jk
+		path_3mer_pair_idx[3*c+0] = register_pair(atoms[0], atoms[1]);	// ij
+		path_3mer_pair_idx[3*c+1] = register_pair(atoms[0], atoms[2]);	// ik
+		path_3mer_pair_idx[3*c+2] = register_pair(atoms[1], atoms[2]);	// jk
 	}
 
 	for (int c = 0; c < neighborlist_4mers.size(); c++)
 	{
 		const std::vector<int> & atoms = neighborlist_4mers[c];
 
-		csf_4mer_pair_idx[6*c+0] = register_pair(atoms[0], atoms[1]);	// ij
-		csf_4mer_pair_idx[6*c+1] = register_pair(atoms[0], atoms[2]);	// ik
-		csf_4mer_pair_idx[6*c+2] = register_pair(atoms[0], atoms[3]);	// il
-		csf_4mer_pair_idx[6*c+3] = register_pair(atoms[1], atoms[2]);	// jk
-		csf_4mer_pair_idx[6*c+4] = register_pair(atoms[1], atoms[3]);	// jl
-		csf_4mer_pair_idx[6*c+5] = register_pair(atoms[2], atoms[3]);	// kl
+		path_4mer_pair_idx[6*c+0] = register_pair(atoms[0], atoms[1]);	// ij
+		path_4mer_pair_idx[6*c+1] = register_pair(atoms[0], atoms[2]);	// ik
+		path_4mer_pair_idx[6*c+2] = register_pair(atoms[0], atoms[3]);	// il
+		path_4mer_pair_idx[6*c+3] = register_pair(atoms[1], atoms[2]);	// jk
+		path_4mer_pair_idx[6*c+4] = register_pair(atoms[1], atoms[3]);	// jl
+		path_4mer_pair_idx[6*c+5] = register_pair(atoms[2], atoms[3]);	// kl
 	}
 
 	// Per-pair distance and distance vector (filled every step in compute()) and the polynomial
 	// cache of the calculator, all sized for the new number of pairs
 
-	csf_pair_r .resize(csf_pair_i.size());
-	csf_pair_dr.resize(CHDIM*csf_pair_i.size());
+	path_pair_r .resize(path_pair_i.size());
+	path_pair_dr.resize(CHDIM*path_pair_i.size());
 
-	chimes_calculator.csf_resize_cache(csf_pair_i.size());
+	chimes_calculator.path_resize_cache(path_pair_i.size());
 }
 
 // ---------------------------------------------------------------------------------------------
 // 1- and 2-body terms
 // ---------------------------------------------------------------------------------------------
-void PairCHIMES::compute_csf_2B()
+void PairCHIMES::compute_path_2B()
 {
 	// 1- and 2-body forces, energy and virial. The pairs are those of the 2-body loop of compute():
-	// i local, tag[j] > tag[i]. Pairs of one pair type are collected and evaluated csf_lanes at a
-	// time by chimesFF::csf_compute_2B_batch, which returns the energy and dE/dr of each pair;
+	// i local, tag[j] > tag[i]. Pairs of one pair type are collected and evaluated path_lanes at a
+	// time by chimesFF::path_compute_2B_batch, which returns the energy and dE/dr of each pair;
 	// forces and stress follow from dE/dr and the pair vector, as in chimesFF::compute_2B. Pairs in
 	// the penalty region or below the inner cutoff go to compute_2B one at a time.
 
-	const int lanes    = chimesFF::csf_lanes;
+	const int lanes    = chimesFF::path_lanes;
 	const int natmtyps = chimes_calculator.natmtyps;
 
 	double **x    = atom->x;
@@ -2488,27 +2495,27 @@ void PairCHIMES::compute_csf_2B()
 	double energy_1b_sum = 0.0;
 	double energy_sum    = 0.0;
 	double stress_sum[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-	double batch_energy[chimesFF::csf_lanes];
-	double batch_deriv[chimesFF::csf_lanes];
+	double batch_energy[chimesFF::path_lanes];
+	double batch_deriv[chimesFF::path_lanes];
 
 	chimes2BTmp chimes_2btmp(chimes_calculator.poly_orders[0]);
 
-	const int npairtyps = csf_2b_batch_count.size();
+	const int npairtyps = path_2b_batch_count.size();
 
 	for (int p = 0; p < npairtyps; p++)
-		csf_2b_batch_count[p] = 0;
+		path_2b_batch_count[p] = 0;
 
 	// Evaluate the waiting pairs of pair type p (at most "lanes") and apply their forces and
 	// tallies. Called when a buffer is full and once per pair type at the end.
 
 	auto sweep_batch = [&](int p)
 	{
-		const int     npairs = csf_2b_batch_count[p];
-		const int    *atoms  = &csf_2b_batch_atoms[p*lanes*2];
-		const double *r      = &csf_2b_batch_r[p*lanes];
-		const double *drs    = &csf_2b_batch_dr[p*lanes*CHDIM];
+		const int     npairs = path_2b_batch_count[p];
+		const int    *atoms  = &path_2b_batch_atoms[p*lanes*2];
+		const double *r      = &path_2b_batch_r[p*lanes];
+		const double *drs    = &path_2b_batch_dr[p*lanes*CHDIM];
 
-		chimes_calculator.csf_compute_2B_batch(p, npairs, r, batch_energy, batch_deriv);
+		chimes_calculator.path_compute_2B_batch(p, npairs, r, batch_energy, batch_deriv);
 
 		for (int w = 0; w < npairs; w++)
 		{
@@ -2561,7 +2568,7 @@ void PairCHIMES::compute_csf_2B()
 			}
 		}
 
-		csf_2b_batch_count[p] = 0;
+		path_2b_batch_count[p] = 0;
 	};
 
 	for (int ii = 0; ii < inum; ii++)
@@ -2594,7 +2601,7 @@ void PairCHIMES::compute_csf_2B()
 		const int   *jlist = firstneigh[i];
 		const int    jnum  = numneigh[i];
 		const double xi = x[i][0], yi = x[i][1], zi = x[i][2];
-		const int   *pair_type_i = &csf_2b_pair_type[ityp*natmtyps];
+		const int   *pair_type_i = &path_2b_pair_type[ityp*natmtyps];
 
 		for (int jj = 0; jj < jnum; jj++)
 		{
@@ -2610,7 +2617,7 @@ void PairCHIMES::compute_csf_2B()
 
 			// p = ChIMES pair type of (i,j); it selects the cutoffs and the batch buffer
 			const int    p     = pair_type_i[jtyp];
-			const double outer = csf_2b_outer[p];
+			const double outer = path_2b_outer[p];
 			const double dx    = x[j][0] - xi;
 			const double dy    = x[j][1] - yi;
 			const double dz    = x[j][2] - zi;
@@ -2630,16 +2637,16 @@ void PairCHIMES::compute_csf_2B()
 			// Above batch_min (with a small margin) the pair has no penalty term and the normal
 			// polynomial form, so it can wait in the batch buffer of its pair type
 
-			if (dist > csf_2b_batch_min[p] + 1.0e-9)
+			if (dist > path_2b_batch_min[p] + 1.0e-9)
 			{
-				const int w = csf_2b_batch_count[p]++;
+				const int w = path_2b_batch_count[p]++;
 
-				csf_2b_batch_atoms[(p*lanes + w)*2]         = i;
-				csf_2b_batch_atoms[(p*lanes + w)*2 + 1]     = j;
-				csf_2b_batch_r    [p*lanes + w]             = dist;
-				csf_2b_batch_dr   [(p*lanes + w)*CHDIM]     = dx;
-				csf_2b_batch_dr   [(p*lanes + w)*CHDIM + 1] = dy;
-				csf_2b_batch_dr   [(p*lanes + w)*CHDIM + 2] = dz;
+				path_2b_batch_atoms[(p*lanes + w)*2]         = i;
+				path_2b_batch_atoms[(p*lanes + w)*2 + 1]     = j;
+				path_2b_batch_r    [p*lanes + w]             = dist;
+				path_2b_batch_dr   [(p*lanes + w)*CHDIM]     = dx;
+				path_2b_batch_dr   [(p*lanes + w)*CHDIM + 1] = dy;
+				path_2b_batch_dr   [(p*lanes + w)*CHDIM + 2] = dz;
 
 				// Buffer full: evaluate these "lanes" pairs now
 				if (w + 1 == lanes)
@@ -2681,7 +2688,7 @@ void PairCHIMES::compute_csf_2B()
 	// Partly filled buffers
 
 	for (int p = 0; p < npairtyps; p++)
-		if (csf_2b_batch_count[p] > 0)
+		if (path_2b_batch_count[p] > 0)
 			sweep_batch(p);
 
 	// Global-only tallies: one call each for the summed 1-body energy and the summed 2-body energy
@@ -2706,9 +2713,9 @@ void PairCHIMES::compute_csf_2B()
 // ---------------------------------------------------------------------------------------------
 // 3-body term by pair-level reuse
 // ---------------------------------------------------------------------------------------------
-void PairCHIMES::build_csf_3B_order()
+void PairCHIMES::build_path_3B_order()
 {
-	// Cluster key and slot pair indices of every triangle for chimesFF::csf_compute_3B_reuse, in
+	// Cluster key and slot pair indices of every triangle for chimesFF::path_compute_3B_reuse, in
 	// list order. The kernel rebuilds its pair matrices when the (i,j) pair or the key changes, so in
 	// a model with several atom types the triangles of each run of equal (i,j) are grouped by the
 	// type of k. Called when the lists are rebuilt.
@@ -2717,18 +2724,18 @@ void PairCHIMES::build_csf_3B_order()
 	const int natmtyps   = chimes_calculator.natmtyps;
 	int      *type       = atom->type;
 
-	csf_3b_keys .resize(ntriangles);
-	csf_3b_pairs.resize(3*(size_t)ntriangles);
+	path_3b_keys .resize(ntriangles);
+	path_3b_pairs.resize(3*(size_t)ntriangles);
 
 	if (natmtyps == 1)
 	{
 		// One cluster type: list order as it is
 
-		csf_3b_keys.assign(ntriangles, 0);
+		path_3b_keys.assign(ntriangles, 0);
 
 		// ">> 1" drops the direction bit and leaves the pair index
 		for (size_t s = 0; s < 3*(size_t)ntriangles; s++)
-			csf_3b_pairs[s] = csf_3mer_pair_idx[s] >> 1;
+			path_3b_pairs[s] = path_3mer_pair_idx[s] >> 1;
 
 		return;
 	}
@@ -2747,7 +2754,7 @@ void PairCHIMES::build_csf_3B_order()
 
 		int run_end = run_begin + 1;
 
-		while ((run_end < ntriangles) && (csf_3mer_pair_idx[3*run_end] == csf_3mer_pair_idx[3*run_begin]))
+		while ((run_end < ntriangles) && (path_3mer_pair_idx[3*run_end] == path_3mer_pair_idx[3*run_begin]))
 			run_end++;
 
 		for (int ktyp = 0; ktyp < natmtyps; ktyp++)
@@ -2762,10 +2769,10 @@ void PairCHIMES::build_csf_3B_order()
 				for (int a = 0; a < 3; a++)
 					typ_idxs[a] = chimes_type[type[atoms[a]]-1];
 
-				csf_3b_keys[dest] = chimes_calculator.csf_cluster_key(3, typ_idxs);
+				path_3b_keys[dest] = chimes_calculator.path_cluster_key(3, typ_idxs);
 
 				for (int s = 0; s < 3; s++)
-					csf_3b_pairs[3*(size_t)dest + s] = csf_3mer_pair_idx[3*c + s] >> 1;
+					path_3b_pairs[3*(size_t)dest + s] = path_3mer_pair_idx[3*c + s] >> 1;
 
 				dest++;
 			}
@@ -2774,46 +2781,46 @@ void PairCHIMES::build_csf_3B_order()
 		run_begin = run_end;
 	}
 
-	csf_3b_keys .resize(dest);	// equal to ntriangles unless an atom has no ChIMES type
-	csf_3b_pairs.resize(3*(size_t)dest);
+	path_3b_keys .resize(dest);	// equal to ntriangles unless an atom has no ChIMES type
+	path_3b_pairs.resize(3*(size_t)dest);
 }
 
-void PairCHIMES::compute_csf_3B_reuse()
+void PairCHIMES::compute_path_3B_reuse()
 {
-	// 3-body forces, energy and virial by pair-level reuse (chimesFF::csf_compute_3B_reuse), with
-	// the triangles as prepared by build_csf_3B_order. dE/dr is accumulated per pair and turned
+	// 3-body forces, energy and virial by pair-level reuse (chimesFF::path_compute_3B_reuse), with
+	// the triangles as prepared by build_path_3B_order. dE/dr is accumulated per pair and turned
 	// into forces and virial once per pair. Only global energy and virial tallies are made; see
 	// compute() for the per-atom case.
 
 	double **f = atom->f;
 
-	const int npairs_registered = csf_pair_i.size();
+	const int npairs_registered = path_pair_i.size();
 
 	// dE/dr of every registered pair, summed over all triangles that contain the pair
 
-	csf_pair_deriv.assign(npairs_registered, 0.0);
+	path_pair_deriv.assign(npairs_registered, 0.0);
 
 	double energy = 0.0;
 
-	chimes_calculator.csf_compute_3B_reuse(csf_3b_keys.size(), csf_3b_keys.data(), csf_3b_pairs.data(), csf_pair_deriv.data(), energy);
+	chimes_calculator.path_compute_3B_reuse(path_3b_keys.size(), path_3b_keys.data(), path_3b_pairs.data(), path_pair_deriv.data(), energy);
 
 	double stress[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
 
 	// One force update per pair instead of one per pair per cluster. dr is the stored vector
-	// from csf_pair_i to csf_pair_j, so no direction bit is needed here. Pairs that
+	// from path_pair_i to path_pair_j, so no direction bit is needed here. Pairs that
 	// received nothing (beyond the cutoffs) are skipped.
 
 	for (int p = 0; p < npairs_registered; p++)
 	{
-		double deriv = csf_pair_deriv[p];
+		double deriv = path_pair_deriv[p];
 
 		if (deriv == 0.0)
 			continue;
 
-		int     i       = csf_pair_i[p];
-		int     j       = csf_pair_j[p];
-		double *dr      = &csf_pair_dr[CHDIM*p];
-		double  fscalar = deriv / csf_pair_r[p];
+		int     i       = path_pair_i[p];
+		int     j       = path_pair_j[p];
+		double *dr      = &path_pair_dr[CHDIM*p];
+		double  fscalar = deriv / path_pair_r[p];
 
 		for (int idx = 0; idx < CHDIM; idx++)
 		{
@@ -2855,7 +2862,7 @@ void PairCHIMES::compute_csf_3B_reuse()
 // 3- or 4-body term by the tree sweep (fallback of the reuse kernels, and the path used on
 // steps with per-atom tallies)
 // ---------------------------------------------------------------------------------------------
-void PairCHIMES::compute_csf(int nbody)
+void PairCHIMES::compute_path(int nbody)
 {
 	// 3- or 4-body forces, energy and virial from the pair cache. Each cluster returns its energy and
 	// dE/dr for every slot; the forces and stress of a slot follow from dE/dr and the pair vector,
@@ -2868,7 +2875,7 @@ void PairCHIMES::compute_csf(int nbody)
 	const int (*slot_atoms)[2] = (nbody == 3) ? slot_atoms_3b : slot_atoms_4b;
 
 	const std::vector<std::vector<int> > & clusters         = (nbody == 3) ? neighborlist_3mers : neighborlist_4mers;
-	const int                            * cluster_pair_idx = (nbody == 3) ? csf_3mer_pair_idx.data() : csf_4mer_pair_idx.data();
+	const int                            * cluster_pair_idx = (nbody == 3) ? path_3mer_pair_idx.data() : path_4mer_pair_idx.data();
 
 	double **f    = atom->f;
 	int     *type = atom->type;
@@ -2900,8 +2907,8 @@ void PairCHIMES::compute_csf(int nbody)
 		{
 			int     p       = cluster_pair_idx[npairs*c + s] >> 1;
 			double  sign    = (cluster_pair_idx[npairs*c + s] & 1) ? -1.0 : 1.0;	// slot runs against the stored direction
-			double *dr      = &csf_pair_dr[CHDIM*p];
-			double  fscalar = deriv[s] / csf_pair_r[p];
+			double *dr      = &path_pair_dr[CHDIM*p];
+			double  fscalar = deriv[s] / path_pair_r[p];
 			int     u       = atoms[slot_atoms[s][0]];
 			int     v       = atoms[slot_atoms[s][1]];
 
@@ -2944,36 +2951,36 @@ void PairCHIMES::compute_csf(int nbody)
 		}
 	};
 
-	if (csf_simd)
+	if (path_simd)
 	{
-		// Active clusters are collected per cluster key and swept csf_lanes at a time
+		// Active clusters are collected per cluster key and swept path_lanes at a time
 
-		const int lanes = chimesFF::csf_lanes;
-		const int nkeys = chimes_calculator.csf_ncluster_keys(nbody);
+		const int lanes = chimesFF::path_lanes;
+		const int nkeys = chimes_calculator.path_ncluster_keys(nbody);
 
-		if (csf_batches.size() < nkeys)
-			csf_batches.resize(nkeys);
+		if (path_batches.size() < nkeys)
+			path_batches.resize(nkeys);
 
 		for (int k = 0; k < nkeys; k++)
-			csf_batches[k].clear();
+			path_batches[k].clear();
 
-		int    batch_pair_idxs[chimesFF::csf_lanes * 6];
-		double batch_energy[chimesFF::csf_lanes];
-		double batch_deriv[chimesFF::csf_lanes * 6];
+		int    batch_pair_idxs[chimesFF::path_lanes * 6];
+		double batch_energy[chimesFF::path_lanes];
+		double batch_deriv[chimesFF::path_lanes * 6];
 
 		// Evaluate the waiting clusters of one key (at most "lanes") in one tree sweep, then
 		// apply forces and tallies cluster by cluster
 
 		auto sweep_batch = [&](int key)
 		{
-			std::vector<int> & batch = csf_batches[key];
+			std::vector<int> & batch = path_batches[key];
 			int nclusters = batch.size();
 
 			for (int w = 0; w < nclusters; w++)
 				for (int s = 0; s < npairs; s++)
 					batch_pair_idxs[w*npairs + s] = cluster_pair_idx[npairs*batch[w] + s] >> 1;
 
-			chimes_calculator.csf_compute_batch(nbody, key, batch_pair_idxs, nclusters, batch_energy, batch_deriv);
+			chimes_calculator.path_compute_batch(nbody, key, batch_pair_idxs, nclusters, batch_energy, batch_deriv);
 
 			for (int w = 0; w < nclusters; w++)
 				apply_cluster(batch[w], batch_energy[w], &batch_deriv[w*npairs]);
@@ -2991,24 +2998,24 @@ void PairCHIMES::compute_csf(int nbody)
 			for (int s = 0; s < npairs; s++)
 				pair_idxs[s] = cluster_pair_idx[npairs*c + s] >> 1;
 
-			int key = chimes_calculator.csf_cluster_key(nbody, typ_idxs);
+			int key = chimes_calculator.path_cluster_key(nbody, typ_idxs);
 
 			// Clusters with a pair beyond its cutoff are dropped here, so every lane of a batch
 			// holds a cluster that interacts
 
-			if (!chimes_calculator.csf_cluster_active(nbody, key, pair_idxs))
+			if (!chimes_calculator.path_cluster_active(nbody, key, pair_idxs))
 				continue;
 
-			csf_batches[key].push_back(c);
+			path_batches[key].push_back(c);
 
 			// A full batch of this cluster type: sweep it now
-			if (csf_batches[key].size() == lanes)
+			if (path_batches[key].size() == lanes)
 				sweep_batch(key);
 		}
 
 		// Remaining partly filled batches, one per cluster type
 		for (int k = 0; k < nkeys; k++)
-			if (!csf_batches[k].empty())
+			if (!path_batches[k].empty())
 				sweep_batch(k);
 	}
 	else
@@ -3025,9 +3032,9 @@ void PairCHIMES::compute_csf(int nbody)
 			for (int s = 0; s < npairs; s++)
 				pair_idxs[s] = cluster_pair_idx[npairs*c + s] >> 1;
 
-			int key = chimes_calculator.csf_cluster_key(nbody, typ_idxs);
+			int key = chimes_calculator.path_cluster_key(nbody, typ_idxs);
 
-			if (chimes_calculator.csf_compute_cluster(nbody, key, pair_idxs, energy, deriv))
+			if (chimes_calculator.path_compute_cluster(nbody, key, pair_idxs, energy, deriv))
 				apply_cluster(c, energy, deriv);
 		}
 	}
@@ -3054,9 +3061,9 @@ void PairCHIMES::compute_csf(int nbody)
 // ---------------------------------------------------------------------------------------------
 // 4-body term by hierarchical reuse
 // ---------------------------------------------------------------------------------------------
-void PairCHIMES::compute_csf_4B_reuse()
+void PairCHIMES::compute_path_4B_reuse()
 {
-	// 4-body forces, energy and virial by hierarchical reuse (chimesFF::csf_compute_4B_reuse).
+	// 4-body forces, energy and virial by hierarchical reuse (chimesFF::path_compute_4B_reuse).
 	// Active clusters are grouped by type key in list order, so the (i,j) and (i,j,k) runs of each
 	// key stay contiguous; dE/dr is accumulated per pair and turned into forces and virial once per
 	// pair. Only global energy and virial tallies are made; see compute() for the per-atom case.
@@ -3066,16 +3073,16 @@ void PairCHIMES::compute_csf_4B_reuse()
 	double **f    = atom->f;
 	int     *type = atom->type;
 
-	const int npairs_registered = csf_pair_i.size();
-	const int nkeys             = chimes_calculator.csf_ncluster_keys(4);
+	const int npairs_registered = path_pair_i.size();
+	const int nkeys             = chimes_calculator.path_ncluster_keys(4);
 
-	csf_pair_deriv.assign(npairs_registered, 0.0);
+	path_pair_deriv.assign(npairs_registered, 0.0);
 
-	if (csf_batches.size() < nkeys)
-		csf_batches.resize(nkeys);
+	if (path_batches.size() < nkeys)
+		path_batches.resize(nkeys);
 
 	for (int k = 0; k < nkeys; k++)
-		csf_batches[k].clear();
+		path_batches[k].clear();
 
 	int typ_idxs[4];
 	int pair_idxs[6];
@@ -3092,42 +3099,42 @@ void PairCHIMES::compute_csf_4B_reuse()
 			typ_idxs[a] = chimes_type[type[atoms[a]]-1];
 
 		for (int s = 0; s < 6; s++)
-			pair_idxs[s] = csf_4mer_pair_idx[6*c + s] >> 1;
+			pair_idxs[s] = path_4mer_pair_idx[6*c + s] >> 1;
 
-		int key = chimes_calculator.csf_cluster_key(4, typ_idxs);
+		int key = chimes_calculator.path_cluster_key(4, typ_idxs);
 
-		if (chimes_calculator.csf_cluster_active(4, key, pair_idxs))
-			csf_batches[key].push_back(c);
+		if (chimes_calculator.path_cluster_active(4, key, pair_idxs))
+			path_batches[key].push_back(c);
 	}
 
 	double energy = 0.0;
 
 	for (int key = 0; key < nkeys; key++)
 	{
-		const std::vector<int> & clusters  = csf_batches[key];
+		const std::vector<int> & clusters  = path_batches[key];
 		const int                nclusters = clusters.size();
 
 		if (nclusters == 0)
 			continue;
 
 		// Step 2: flat arrays of the atoms and pair indices of this key's tetrahedra, then one
-		// kernel call for the key. The kernel adds to energy and to csf_pair_deriv.
+		// kernel call for the key. The kernel adds to energy and to path_pair_deriv.
 
-		csf_4b_atoms    .resize(4*nclusters);
-		csf_4b_pair_idxs.resize(6*nclusters);
+		path_4b_atoms    .resize(4*nclusters);
+		path_4b_pair_idxs.resize(6*nclusters);
 
 		for (int w = 0; w < nclusters; w++)
 		{
 			const int *atoms = neighborlist_4mers[clusters[w]].data();
 
 			for (int a = 0; a < 4; a++)
-				csf_4b_atoms[4*w + a] = atoms[a];
+				path_4b_atoms[4*w + a] = atoms[a];
 
 			for (int s = 0; s < 6; s++)
-				csf_4b_pair_idxs[6*w + s] = csf_4mer_pair_idx[6*clusters[w] + s] >> 1;
+				path_4b_pair_idxs[6*w + s] = path_4mer_pair_idx[6*clusters[w] + s] >> 1;
 		}
 
-		chimes_calculator.csf_compute_4B_reuse(key, nclusters, csf_4b_atoms.data(), csf_4b_pair_idxs.data(), csf_pair_deriv.data(), energy);
+		chimes_calculator.path_compute_4B_reuse(key, nclusters, path_4b_atoms.data(), path_4b_pair_idxs.data(), path_pair_deriv.data(), energy);
 	}
 
 	// Step 3: forces and virial, once per pair, from the accumulated dE/dr
@@ -3135,20 +3142,20 @@ void PairCHIMES::compute_csf_4B_reuse()
 	double stress[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
 
 	// One force update per pair instead of one per pair per cluster. dr is the stored vector
-	// from csf_pair_i to csf_pair_j, so no direction bit is needed here. Pairs that
+	// from path_pair_i to path_pair_j, so no direction bit is needed here. Pairs that
 	// received nothing (beyond the cutoffs) are skipped.
 
 	for (int p = 0; p < npairs_registered; p++)
 	{
-		double deriv = csf_pair_deriv[p];
+		double deriv = path_pair_deriv[p];
 
 		if (deriv == 0.0)
 			continue;
 
-		int     i       = csf_pair_i[p];
-		int     j       = csf_pair_j[p];
-		double *dr      = &csf_pair_dr[CHDIM*p];
-		double  fscalar = deriv / csf_pair_r[p];
+		int     i       = path_pair_i[p];
+		int     j       = path_pair_j[p];
+		double *dr      = &path_pair_dr[CHDIM*p];
+		double  fscalar = deriv / path_pair_r[p];
 
 		for (int idx = 0; idx < CHDIM; idx++)
 		{
@@ -3165,7 +3172,7 @@ void PairCHIMES::compute_csf_4B_reuse()
 	}
 
 	// One tally call with the summed energy and virial (atom list is a placeholder, as in
-	// compute_csf_3B_reuse)
+	// compute_path_3B_reuse)
 
 	if (evflag && !neighborlist_4mers.empty())
 	{

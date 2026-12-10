@@ -155,14 +155,14 @@ This pattern uses **hybrid ChIMES + MOMB** specifically to add **D2 dispersion c
     3. Assumes user wants single-atom energies to be added to the system energy. If you don't want to, zero the energy offsets in the parameter file
 
 
-Compressed sparse fiber evaluation (csf)
+Compressed sparse fiber evaluation (pathchimes)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Installing with ``./install.sh CSF`` (which adds ``-DCHIMES_CSF`` to the compiler flags) compiles in the compressed sparse fiber (CSF) evaluation of the 2-, 3- and 4-body ChIMES terms, an exact and faster reorganization of the default evaluation, selected at run time by the keyword ``csf``. ``CSF`` can be given alone or together with one of the other install options, in either order, for example ``./install.sh TABULATION CSF``, ``./install.sh TABULATION_PROF CSF`` or ``./install.sh FINGERPRINT CSF``. Without the keyword, an executable built with ``CSF`` runs the default code.
+Installing with ``./install.sh PATHCHIMES`` (which adds ``-DCHIMES_PATH`` to the compiler flags) compiles in the PathChIMES evaluation of the 2-, 3- and 4-body ChIMES terms, an exact and faster reorganization of the default evaluation, selected at run time by the keyword ``pathchimes``. ``PATHCHIMES`` can be given alone or together with one of the other install options, in either order, for example ``./install.sh TABULATION PATHCHIMES``, ``./install.sh TABULATION_PROF PATHCHIMES`` or ``./install.sh FINGERPRINT PATHCHIMES``. Without the keyword, an executable built with ``PATHCHIMES`` runs the default code.
 
 .. code-block:: text
 
-    ./install.sh CSF
+    ./install.sh PATHCHIMES
 
 In the LAMMPS input:
 
@@ -170,10 +170,10 @@ In the LAMMPS input:
 
     neighbor        0.3 bin
     neigh_modify    delay 0 every 1 check yes
-    pair_style      chimesFF csf
+    pair_style      chimesFF pathchimes
     pair_coeff      * * some_standard_chimes_parameter_file.txt
 
-``csf`` evaluates the same polynomials with the same coefficients as the default code, reordered. Energies, forces and the virial agree with the default evaluation to floating-point roundoff (relative differences of about 1e-13, the size of the differences the default code shows between MPI rank counts), and parameter files are unchanged. It combines:
+``pathchimes`` evaluates the same polynomials with the same coefficients as the default code, reordered. Energies, forces and the virial agree with the default evaluation to floating-point roundoff (relative differences of about 1e-13, the size of the differences the default code shows between MPI rank counts), and parameter files are unchanged. It combines:
 
 * a per-pair cache of the cutoff-weighted Chebyshev polynomials and their derivatives, computed once per pair per step instead of once per cluster the pair belongs to;
 * sum factorization: the coefficients of each cluster type are stored as a compressed sparse fiber tree, and one sweep of the tree returns the cluster energy and every pair derivative, so partial products shared by terms are formed once;
@@ -185,18 +185,18 @@ In the LAMMPS input:
 * cluster lists built as the triangles and tetrahedra of the Vietoris-Rips complex with adjacency bitsets instead of nested distance loops (the default loops are used automatically, on every rank, when the box is smaller than twice the padded many-body cutoff);
 * a flat hash table for the pair bookkeeping, and cluster ownership by a hash of the atom tag rather than the tag itself, which balances the work across MPI ranks.
 
-Keywords after ``csf`` switch single changes off for testing: ``nosimd`` (one cluster at a time), ``norips`` (default cluster-list loops), ``orient tag`` (default ownership rule), ``nok4`` (4-body term by the tree sweep instead of hierarchical reuse), ``nok3`` (3-body term by the tree sweep instead of pair-level reuse), ``nok4sym`` (hierarchical reuse without the pair-level symmetry) and ``no2bsimd`` (2-body term one pair at a time). Setting the environment variable ``CHIMES_TIMING=1`` prints the time spent in each phase at exit, and ``CHIMES_MEMORY=1`` the memory held by the many-body data structures. Without the ``CSF`` build option the keyword is an error.
+Keywords after ``pathchimes`` switch single changes off for testing: ``nosimd`` (one cluster at a time), ``norips`` (default cluster-list loops), ``orient tag`` (default ownership rule), ``nok4`` (4-body term by the tree sweep instead of hierarchical reuse), ``nok3`` (3-body term by the tree sweep instead of pair-level reuse), ``nok`` (short for ``nok3 nok4``: both many-body terms by the tree sweep, with every other change left on), ``nok4sym`` (hierarchical reuse without the pair-level symmetry) and ``no2bsimd`` (2-body term one pair at a time). Setting the environment variable ``CHIMES_TIMING=1`` prints the time spent in each phase at exit, and ``CHIMES_MEMORY=1`` the memory held by the many-body data structures. Without the ``PATHCHIMES`` build option the keyword is an error.
 
-When ``csf`` starts it prints one line that lists the active kernels, for example:
+When ``pathchimes`` starts it prints one line that lists the active kernels, for example:
 
 .. code-block:: text
 
-    chimesFF: csf evaluation enabled; SIMD batches on, bitset cluster lists on, cluster ownership by hashed tag, 4-body by hierarchical reuse with pair-level symmetry, 3-body by pair-level reuse, 2-body in SIMD batches
+    chimesFF: pathchimes evaluation enabled; SIMD batches on, bitset cluster lists on, cluster ownership by hashed tag, 4-body by hierarchical reuse with pair-level symmetry, 3-body by pair-level reuse, 2-body in SIMD batches
 
-Cases in which ``csf`` or one of its kernels is not used:
+Cases in which ``pathchimes`` or one of its kernels is not used:
 
-* ``csf`` evaluates the analytic polynomials. It is ignored, with a message, when the parameter file requests tabulated 3-body parameters or a tabulated or decomposed 4-body term (CPD-Poly, tabulated CPD, SVD 4|2 or SVD 3|3; see the ``TABULATION`` option), and in fingerprint runs. The run then uses the same code as without the keyword and gives the same output.
-* With a tabulated 2-body term only, ``csf`` is used for the 3- and 4-body terms and the 2-body term is read from its table.
+* ``pathchimes`` evaluates the analytic polynomials. It is ignored, with a message, when the parameter file requests tabulated 3-body parameters or a tabulated or decomposed 4-body term (CPD-Poly, tabulated CPD, SVD 4|2 or SVD 3|3; see the ``TABULATION`` option), and in fingerprint runs. The run then uses the same code as without the keyword and gives the same output.
+* With a tabulated 2-body term only, ``pathchimes`` is used for the 3- and 4-body terms and the 2-body term is read from its table.
 * The pair-level and hierarchical reuse kernels need 2 to 16 (3-body) and 2 to 8 (4-body) basis functions per pair. Outside these ranges the term is evaluated by the tree sweep, with a message.
 * On steps that need per-atom energies or per-atom virials (for example ``compute pe/atom`` or ``compute stress/atom``), the 3- and 4-body terms are evaluated by the tree sweep, because the reuse kernels return sums over clusters and not per-cluster values. Results are the same.
 * When the box is thinner than twice the padded many-body cutoff, the cluster lists are built by the default loops.
@@ -206,19 +206,19 @@ For full speed compile with OpenMP SIMD and the target vector instruction set; t
 Time per MD step on one node with two Intel Xeon Platinum 8480+ processors (112 MPI ranks, Intel ``icpx`` 2024.2.1, AVX-512, 0.3 Angstrom skin, median of three runs):
 
 =============================  =======  ============  ===============================  ============  =======
-Model                          Atoms    Default (ms)  ``csf nok4 nok3 no2bsimd`` (ms)  ``csf`` (ms)  Speedup
+Model                          Atoms    Default (ms)  ``pathchimes nok4 nok3 no2bsimd`` (ms)  ``pathchimes`` (ms)  Speedup
 =============================  =======  ============  ===============================  ============  =======
 Carbon-2.0 Large (2+3+4-body)  12,800   17,359        114                              28.5          610x
 Carbon-2.0 Small (2+3+4-body)  102,400  684           50.3                             29.3          23x
 Water (2+3-body)               49,152   3,061         515                              389           7.9x
 =============================  =======  ============  ===============================  ============  =======
 
-The fourth column is the evaluation without the three reuse and 2-body kernels (tree sweeps only). The speedup is the default time divided by the ``csf`` time. The gain grows with the number of 4-body coefficients and is smallest for models whose time is dominated by building the cluster lists.
+The fourth column is the evaluation without the three reuse and 2-body kernels (tree sweeps only). The speedup is the default time divided by the ``pathchimes`` time. The gain grows with the number of 4-body coefficients and is smallest for models whose time is dominated by building the cluster lists.
 
-To check an installation, run the scripts in ``etc/lmp/tests/test_suite-csf`` (see ``etc/lmp/tests/README``):
+To check an installation, run the scripts in ``etc/lmp/tests/test_suite-pathchimes`` (see ``etc/lmp/tests/README``):
 
-* ``roundoff_check.sh`` compares energy, virial and every force component between the default evaluation and each ``csf`` option for five cases: Carbon-2.0 Small, HN3 (two elements), Carbon-2.0 Large in a box with periodic self-images, water (no 4-body term) and a compressed carbon cell with pairs in the penalty region;
+* ``roundoff_check.sh`` compares energy, virial and every force component between the default evaluation and each ``pathchimes`` option for five cases: Carbon-2.0 Small, HN3 (two elements), Carbon-2.0 Large in a box with periodic self-images, water (no 4-body term) and a compressed carbon cell with pairs in the penalty region;
 * ``peratom_check.sh`` compares per-atom energies and per-atom virials;
-* ``tabulation_check.sh`` (needs ``./install.sh TABULATION CSF``) checks that ``csf`` is ignored for a 4-body CPD parameter file and that the output is then unchanged.
+* ``tabulation_check.sh`` (needs ``./install.sh TABULATION PATHCHIMES``) checks that ``pathchimes`` is ignored for a 4-body CPD parameter file and that the output is then unchanged.
 
 All three print ``PASS`` or ``FAIL`` for each comparison; relative differences of 1e-15 to 1e-13 are expected.

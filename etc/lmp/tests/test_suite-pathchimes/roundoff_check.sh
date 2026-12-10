@@ -1,10 +1,10 @@
 #!/bin/bash
-# Checks that "pair_style chimesFF csf" reproduces the default evaluation to floating-point roundoff:
+# Checks that "pair_style chimesFF pathchimes" reproduces the default evaluation to floating-point roundoff:
 # energy, virial and every force component, for a single-element and a two-element model, for a box
 # small enough to contain periodic self-images, for a model without a 4-body term (water) and for a
-# compressed cell with pairs in the penalty region, with each csf option, on the MPI ranks given
+# compressed cell with pairs in the penalty region, with each pathchimes option, on the MPI ranks given
 # (default 4). Use more than one rank: some failure modes (e.g. inconsistent cluster ownership) only
-# show up then. Requires a LAMMPS executable built with ./install.sh CSF (../../exe/lmp_mpi_chimes),
+# show up then. Requires a LAMMPS executable built with ./install.sh PATHCHIMES (../../exe/lmp_mpi_chimes),
 # or set LMP.
 #
 #   usage: ./roundoff_check.sh [nprocs] [mpi launcher, default "srun -n"]
@@ -22,10 +22,10 @@ run() { # tag style data param rep scale
 check() { # name data param rep [scale, default 1.0]
     local name=$1 data=$2 param=$3 rep=$4 scale=${5:-1.0}
     run ${name}_default "chimesFF" $data $param $rep $scale
-    for opts in "" "nosimd" "norips" "orient tag" "nok4" "nok4sym" "nok3" "no2bsimd" "nosimd norips orient tag nok4 nok3 no2bsimd"; do
-        local t=${name}_csf_$(echo "x $opts" | tr -d ' ')
-        run $t "chimesFF csf $opts" $data $param $rep $scale
-        python3 roundoff_compare.py "$name csf $opts" log.${name}_default log.$t forces_${name}_default.dump forces_$t.dump || status=1
+    for opts in "" "nosimd" "norips" "orient tag" "nok4" "nok4sym" "nok3" "nok" "no2bsimd" "nosimd norips orient tag nok4 nok3 no2bsimd"; do
+        local t=${name}_pathchimes_$(echo "x $opts" | tr -d ' ')
+        run $t "chimesFF pathchimes $opts" $data $param $rep $scale
+        python3 roundoff_compare.py "$name pathchimes $opts" log.${name}_default log.$t forces_${name}_default.dump forces_$t.dump || status=1
     done
 }
 
@@ -39,5 +39,5 @@ check water           water_1.5gcc_2000K.data.in $FF/published_params.ambH2O.2+3
 # Carbon compressed to 80% of its cell length: pairs in the penalty region and below the inner cutoff
 check carbon2.0-small-compressed liqC_2.5gcc_6000K.data.in $FF/published_params.Carbon-2.0.Small.2+3+4b.Tersoff.txt 2 0.8
 
-[ $status -eq 0 ] && echo "csf roundoff check passed" || echo "csf roundoff check FAILED"
+[ $status -eq 0 ] && echo "pathchimes roundoff check passed" || echo "pathchimes roundoff check FAILED"
 exit $status

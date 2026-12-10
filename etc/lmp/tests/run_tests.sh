@@ -235,57 +235,57 @@ done
 
 
 
-########### For the compressed sparse fiber (CSF) evaluation (csf)
+########### For the PathChIMES evaluation (pathchimes)
 
-echo "Preparing a fresh installation with option CSF."
+echo "Preparing a fresh installation with option PATHCHIMES."
 
 cd ..
-./install.sh CSF
+./install.sh PATHCHIMES
 cd - > /dev/null 2>&1
 
-rm -rf test_suite-csf/current_output > /dev/null 2>&1
-mkdir -p test_suite-csf/current_output
-cd test_suite-csf/current_output
+rm -rf test_suite-pathchimes/current_output > /dev/null 2>&1
+mkdir -p test_suite-pathchimes/current_output
+cd test_suite-pathchimes/current_output
 cp ../* . > /dev/null 2>&1
 
 params=`awk '/serial/{print $NF}' in.lammps`
 cp ../${params} params.txt
 awk '/pair_coeff/{$0="pair_coeff * * params.txt"}{print}' ../in.lammps > in.lammps
 
-echo "Running test: test_suite-csf"
+echo "Running test: test_suite-pathchimes"
 srun -n 36 ../../../exe/lmp_mpi_chimes -i in.lammps > out.lammps
 
 python3 ../../compare_logfiles.py ../expected_output/log.lammps log.lammps > compare.log.lammps
 
 cd - > /dev/null 2>&1
 
-# Roundoff-level comparisons of csf with the default evaluation: energy, virial and forces for every
-# csf option (roundoff_check.sh), and per-atom energies and virials (peratom_check.sh). The full
+# Roundoff-level comparisons of pathchimes with the default evaluation: energy, virial and forces for every
+# pathchimes option (roundoff_check.sh), and per-atom energies and virials (peratom_check.sh). The full
 # output of each script goes to current_output/<script>.log. Lines that are not a PASS go to a compare.*
 # file, so these files are empty when every comparison passes, like the compare.log.lammps files.
 
-cd test_suite-csf
+cd test_suite-pathchimes
 
 for check in roundoff_check peratom_check
 do
-	echo "Running test: test_suite-csf/${check}.sh"
+	echo "Running test: test_suite-pathchimes/${check}.sh"
 	./${check}.sh $NP > current_output/${check}.log 2>&1
 	grep -v "^PASS\|check passed$" current_output/${check}.log > current_output/compare.${check}
 done
 
 cd - > /dev/null 2>&1
 
-# csf must step aside for a tabulated or decomposed 4-body term. This needs both options in one build.
+# pathchimes must step aside for a tabulated or decomposed 4-body term. This needs both options in one build.
 
-echo "Preparing a fresh installation with options TABULATION CSF."
+echo "Preparing a fresh installation with options TABULATION PATHCHIMES."
 
 cd ..
-./install.sh TABULATION CSF
+./install.sh TABULATION PATHCHIMES
 cd - > /dev/null 2>&1
 
-cd test_suite-csf
+cd test_suite-pathchimes
 
-echo "Running test: test_suite-csf/tabulation_check.sh"
+echo "Running test: test_suite-pathchimes/tabulation_check.sh"
 ./tabulation_check.sh $NP > current_output/tabulation_check.log 2>&1
 grep -v "^PASS\|check passed$" current_output/tabulation_check.log > current_output/compare.tabulation_check
 
