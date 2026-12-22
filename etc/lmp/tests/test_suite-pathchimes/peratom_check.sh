@@ -20,7 +20,7 @@ run() { # tag style data param rep
 check() { # name data param rep
     local name=$1 data=$2 param=$3 rep=$4
     run ${name}_peratom_default "chimesFF" $data $param $rep
-    for opts in "" "nok3" "nok4" "no2bsimd" "nosimd"; do
+    for opts in "" "nok3" "nok4" "no2bsimd" "nosimd" "nocache" "csfonly"; do
         local t=${name}_peratom_pathchimes_$(echo "x $opts" | tr -d ' ')
         run $t "chimesFF pathchimes $opts" $data $param $rep
         python3 peratom_compare.py "$name pathchimes $opts" log.${name}_peratom_default log.$t peratom_${name}_peratom_default.dump peratom_$t.dump || status=1

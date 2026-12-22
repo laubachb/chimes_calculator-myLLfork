@@ -35,6 +35,8 @@ endif()
 
 set(c-sources
     "chimesFF/src/chimesFF.cpp"
+    "chimesFF/src/chimesFF_csf.cpp"
+    "chimesFF/src/chimesFF_k3k4.cpp"
     "chimesFF/api/chimescalc_C.cpp"
     "serial_interface/src/serial_chimes_interface.cpp"
     "serial_interface/api/chimescalc_serial_C.cpp")

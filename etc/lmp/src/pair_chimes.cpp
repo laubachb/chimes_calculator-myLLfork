@@ -550,6 +550,7 @@ PairCHIMES::PairCHIMES(LAMMPS *lmp) : Pair(lmp)
     // The timers accumulate wall time per phase and are printed by the destructor if the
     // environment variable CHIMES_TIMING is set to a positive number.
     use_path  = false;
+    path_cache = true;
     path_simd = true;
     path_rips = true;
     path_hash_ownership = true;
@@ -630,7 +631,15 @@ void PairCHIMES::settings(int narg, char **arg)
 	// 3-body term by the SIMD tree sweep instead of by pair-level reuse across triangles. nok is
 	// short for "nok3 nok4": it switches the reuse between clusters off for both many-body terms
 	// and leaves everything else (SIMD batches including the 2-body term, bitset cluster lists,
-	// pair registry, hashed ownership) on. The remaining arguments are handled as before.
+	// pair registry, hashed ownership) on. nocache switches the pair cache off: the stock loops
+	// over the cluster lists run, with the distances and the polynomials computed per cluster as
+	// in compute_3B/compute_4B, and only the sum over the coefficients is done by a scalar tree
+	// sweep. The SIMD batches of the tree sweep and the reuse kernels read the pair cache, so
+	// nocache implies "nosimd nok". The bitset cluster lists, the ownership rule and the 2-body
+	// SIMD batches do not use the cache and stay as selected. csfonly is short for
+	// "nocache norips no2bsimd orient tag": the stock code with the tree sweep as the only change,
+	// for timing the tree sweep alone against the stock evaluation.
+	// The remaining arguments are handled as before.
 	//
 	// The pathchimes keywords are removed from the argument list here and the remaining arguments
 	// are passed to the unchanged parsing code below through narg and arg.
@@ -645,6 +654,15 @@ void PairCHIMES::settings(int narg, char **arg)
 			path_simd = false;
 		else if (utils::strmatch(arg[a], "^norips$"))
 			path_rips = false;
+		else if (utils::strmatch(arg[a], "^nocache$"))
+			path_cache = false;
+		else if (utils::strmatch(arg[a], "^csfonly$"))	// csfonly = nocache norips no2bsimd orient tag
+		{
+			path_cache = false;
+			path_rips = false;
+			path_2b_simd = false;
+			path_hash_ownership = false;
+		}
 		else if (utils::strmatch(arg[a], "^nok$"))	// nok = nok3 nok4: both many-body terms by the tree sweep
 		{
 			path_3b_reuse = false;
@@ -842,6 +860,16 @@ void PairCHIMES::coeff(int narg, char **arg)
 		if (!why.empty())
 			error -> all(FLERR, "pair_style chimesFF pathchimes: " + why);
 
+		// Without the pair cache (keyword nocache) the clusters are evaluated one at a time by the
+		// scalar tree sweep; the SIMD batches and the reuse kernels need the cache
+
+		if (!path_cache)
+		{
+			path_simd     = false;
+			path_3b_reuse = false;
+			path_4b_reuse = false;
+		}
+
 		// The reuse kernels are optional refinements. If one cannot be set up for this parameter
 		// file (reason returned as text), that term is evaluated by the tree sweep instead and
 		// the run continues.
@@ -913,7 +941,8 @@ void PairCHIMES::coeff(int narg, char **arg)
 		// One line that states which kernels are active; the test scripts read it
 
 		if (comm->me == 0)
-			std::cout << "chimesFF: pathchimes evaluation enabled; SIMD batches " << (path_simd ? "on" : "off")
+			std::cout << "chimesFF: pathchimes evaluation enabled; pair cache " << (path_cache ? "on" : "off")
+			          << ", SIMD batches " << (path_simd ? "on" : "off")
 			          << ", bitset cluster lists " << (path_rips ? "on" : "off")
 			          << ", cluster ownership by " << (path_hash_ownership ? "hashed tag" : "tag")
 			          << ", 4-body by " << (path_4b_reuse ? (path_4b_symmetry ? "hierarchical reuse with pair-level symmetry" : "hierarchical reuse") : "tree sweep")
@@ -1459,7 +1488,7 @@ void PairCHIMES::compute(int eflag, int vflag)
 		// The lists are new: index their pairs again (the pair cache is addressed by these
 		// indices) and, for the 3-body reuse kernel, put the triangles in the order it needs
 
-		if (use_path)
+		if (use_path && path_cache)    // The registry addresses the pair cache; without the cache it is not needed
 		{
 			build_path_pair_registry();
 
@@ -1623,7 +1652,7 @@ void PairCHIMES::compute(int eflag, int vflag)
 
 	// if (chimes_calculator.poly_orders[1] > 0 || tmp_FP)
 #ifdef CHIMES_PATH
-	if (use_path && chimes_calculator.poly_orders[1] > 0)
+	if (use_path && path_cache && chimes_calculator.poly_orders[1] > 0)
 	{
 		////////////////////////////////////////
 		// Compute 3- and 4-body interactions through the pair cache
@@ -1720,6 +1749,12 @@ void PairCHIMES::compute(int eflag, int vflag)
 				chimes_calculator.compute_3B( dist_3b, dr_3b, typ_idxs_3b, force_3b, stensor, energy, chimes_3btmp, tmp_force_scalar_3b, tmp_dist_3b, tmp_FP && valid_order);
 			} else {
 			#endif
+#ifdef CHIMES_PATH
+				// pathchimes nocache: the same loop, with the sum over the coefficients by the tree sweep
+				if (use_path && !path_cache)
+					chimes_calculator.path_compute_3B_nocache( dist_3b, dr_3b, typ_idxs_3b, force_3b, stensor, energy);
+				else
+#endif
 				chimes_calculator.compute_3B( dist_3b, dr_3b, typ_idxs_3b, force_3b, stensor, energy, chimes_3btmp);
 			#ifdef FINGERPRINT
 			}
@@ -1772,7 +1807,7 @@ void PairCHIMES::compute(int eflag, int vflag)
 	double time_4b = MPI_Wtime();
 
 	// The next line guards the default 4-body block that follows it
-	if (!use_path)    // Otherwise already done with the 3-body term above
+	if (!(use_path && path_cache))    // Otherwise already done with the 3-body term above
 #endif
 	if (chimes_calculator.poly_orders[2] > 0)
 
@@ -1790,6 +1825,10 @@ void PairCHIMES::compute(int eflag, int vflag)
 
 #ifdef CHIMES_SUBGRAPH_REUSE
 		bool use_sgr = true;
+#ifdef CHIMES_PATH
+		if (use_path)	// pathchimes nocache: this loop with the tree sweep, without the subgraph reuse
+			use_sgr = false;
+#endif
 
 #ifdef FINGERPRINT
 		use_sgr = !tmp_FP;	// fingerprint steps evaluate every quadruplet directly (its distances are recorded)
@@ -1843,6 +1882,12 @@ void PairCHIMES::compute(int eflag, int vflag)
 				chimes_calculator.compute_4B( dist_4b, dr_4b, typ_idxs_4b, force_4b, stensor, energy, chimes_4btmp, tmp_force_scalar_4b, tmp_dist_4b, tmp_FP && valid_order);
 			} else {
 			#endif
+#ifdef CHIMES_PATH
+				// pathchimes nocache: the same loop, with the sum over the coefficients by the tree sweep
+				if (use_path && !path_cache)
+					chimes_calculator.path_compute_4B_nocache( dist_4b, dr_4b, typ_idxs_4b, force_4b, stensor, energy);
+				else
+#endif
 				chimes_calculator.compute_4B( dist_4b, dr_4b, typ_idxs_4b, force_4b, stensor, energy, chimes_4btmp);
 			#ifdef FINGERPRINT
 			}
@@ -1920,7 +1965,7 @@ if (vflag_fdotr)
 // PathChIMES evaluation: the LAMMPS side
 // =============================================================================================
 // The functions from here to the closing #endif are used only with "pair_style chimesFF pathchimes".
-// The numerical kernels are in chimesFF (chimesFF/src/chimesFF.cpp, section "PathChIMES
+// The numerical kernels are in chimesFF (chimesFF/src/chimesFF.cpp, chimesFF_csf.cpp and chimesFF_k3k4.cpp; overview in chimesFF.cpp, section "PathChIMES
 // evaluation"); the functions here prepare their input from the LAMMPS data
 // structures and turn their output into forces, energy and virial.
 //

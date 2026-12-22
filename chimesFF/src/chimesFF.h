@@ -223,8 +223,10 @@ inline void chimes3BTmp::resize(int poly_order)
 //   chimesCSFTree<M>        the coefficients of one cluster type as a prefix tree (M = 3 or 6)
 //   chimesPathAlignedBuffer  a 64-byte aligned array for the dense tensors of the reuse kernels
 //
-// An overview of the method, the notation and a worked example of a tree are at the start of
-// the PathChIMES section of chimesFF.cpp.
+// An overview of the method and the notation are at the start of the PathChIMES section of
+// chimesFF.cpp; a worked example of a tree is at the start of chimesFF_csf.cpp. The member
+// functions are defined in three files: chimesFF.cpp (set-up, pair cache, 2-body batches),
+// chimesFF_csf.cpp (coefficient trees and tree sweep) and chimesFF_k3k4.cpp (reuse kernels k3, k4).
 // =============================================================================================
 // Storage for the PathChIMES evaluation (pair_style chimesFF pathchimes), see chimesFF::path_init.
 
@@ -778,6 +780,14 @@ public:
     void   path_compute_batch(int nbody, int key, const int *pair_idxs, int nclusters, double *energy, double *deriv); // Same for up to path_lanes active clusters of one key, swept together; pair_idxs[c*npairs + slot], energy[c], deriv[c*npairs + slot]
     void   path_memory(size_t & cache_bytes, size_t & tree_bytes);        // Bytes held by the pair caches and by the coefficient trees (for reporting)
 
+    // Tree sweep without the pair cache (keyword nocache). Same arguments as compute_3B/compute_4B
+    // without the temporary: the polynomials and the cutoff function are computed for this cluster
+    // by the same calls as in the stock functions, and only the sum over the coefficients is replaced
+    // by one scalar sweep of the coefficient tree. Used to time the tree sweep alone against the
+    // stock functions. Defined in chimesFF_csf.cpp.
+    void   path_compute_3B_nocache(const vector<double> & dx, const vector<double> & dr, const vector<int> & typ_idxs, vector<double> & force, vector<double> & stress, double & energy);
+    void   path_compute_4B_nocache(const vector<double> & dx, const vector<double> & dr, const vector<int> & typ_idxs, vector<double> & force, vector<double> & stress, double & energy);
+
     // Hierarchical reuse for the 4-body term. The cluster list of one type is a prefix tree:
     // owner atom i, its pairs (i,j), the triangles (i,j,k) on each pair, the tetrahedra (i,j,k,l)
     // on each triangle. With the coefficient tensor held densely in face-first slot order
@@ -943,7 +953,10 @@ private:
     vector<double>                 path_2b_x_diff;        // [pair type] half-width of the Morse variable range
 
     void path_init_2B();
-    chimesPathClusterView path_cluster_view(int nbody, int key);
+    void   path_init_trees();                                             // Builds the coefficient tree of every 3- and 4-body cluster type (chimesFF_csf.cpp)
+    size_t path_tree_bytes();                                             // Bytes held by the coefficient trees (chimesFF_csf.cpp)
+    void   path_compute_nocache(int nbody, const double *dx, const double *dr, const int *typ_idxs, double *force, double *stress, double & energy); // Shared body of path_compute_3B_nocache and path_compute_4B_nocache
+    inline chimesPathClusterView path_cluster_view(int nbody, int key);   // Defined below the class: used by chimesFF.cpp and chimesFF_csf.cpp
     void path_init_variants(int nbody, chimesPathVariants & variants);
     template <int NA> void path_4B_reuse_run(int key, int nclusters, const int *atoms, const int *pair_idxs, double *pair_deriv, double & energy);
     void path_fill_cache_one(chimesPathCache & cache, const chimesPathVariants & variants, int pair_idx, int pair_typ, double dx);
@@ -1028,6 +1041,30 @@ inline void chimesFF::get_fcut(const double dx, const double outer_cutoff, doubl
         }
     }
 }
+
+#ifdef CHIMES_PATH
+inline chimesPathClusterView chimesFF::path_cluster_view(int nbody, int key)
+{
+    // The tables of one cluster key that path_cluster_active and the two tree-sweep entry points
+    // need: cluster type, pair cache, and per slot the cutoff variant and the parameter-file column
+
+    const chimesPathVariants & variants = (nbody == 3) ? path_variants_3b : path_variants_4b;
+
+    chimesPathClusterView view;
+
+    view.npairs          = (nbody == 3) ? 3 : 6;
+    view.clu_idx         = (nbody == 3) ? atom_int_trip_map[key] : atom_int_quad_map[key];
+    view.norder          = variants.order + 1;
+    view.cache           = (nbody == 3) ? &path_cache_3b : &path_cache_4b;
+    view.slot_variant    = &variants.slot_variant[key];
+    view.mapped_pair_idx = nullptr;
+
+    if (view.clu_idx >= 0)
+        view.mapped_pair_idx = (nbody == 3) ? &pair_int_trip_map[key] : &pair_int_quad_map[key];
+
+    return view;
+}
+#endif
 
 inline void chimesFF::get_penalty(const double dx, const int & pair_idx, double & E_penalty, double & force_scalar)
 {

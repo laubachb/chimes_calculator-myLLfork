@@ -89,6 +89,7 @@ fi
 # Copy ChIMES files to correct locations
 
 cp ../../chimesFF/src/chimesFF.{h,cpp}	build/${lammps}/src/MANYBODY/
+cp ../../chimesFF/src/chimesFF_{csf,k3k4}.cpp	build/${lammps}/src/MANYBODY/	# PathChIMES kernels; empty without -DCHIMES_PATH
 cp src/pair_chimes.{h,cpp} 	          	build/${lammps}/src/MANYBODY/
 cp etc/pair.{h,cpp} 			              build/${lammps}/src
 

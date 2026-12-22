@@ -86,6 +86,7 @@ namespace LAMMPS_NS
 			// Switches. use_path is set by the keyword "pathchimes"; the others default to true and are turned
 			// off by the keyword given in brackets, for testing one component at a time.
 			bool                use_path;             // Evaluate the 3- and 4-body terms through the chimesFF pair cache
+			bool                path_cache;           // Basis values of a pair computed once per step and stored (keyword nocache: computed per cluster as in compute_3B/compute_4B, stock cluster loops, scalar tree sweep)
 			bool                path_simd;            // Sweep clusters of one type in SIMD batches (keyword nosimd: one at a time)
 			bool                path_rips;            // Build cluster lists by bitset intersection (keyword norips: the nested loops of build_mb_neighlists)
 			bool                path_hash_ownership;  // A cluster is owned by its atom with the smallest hashed tag (keyword orient tag: smallest tag)
